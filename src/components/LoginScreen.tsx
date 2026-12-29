@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowRight, ShieldCheck, QrCode, BarChart3 } from 'lucide-react';
 import { CyfoLogo } from './CyfoLogo';
+import { PWAInstallButton } from './PWAInstallButton';
 import { CYFO_IMAGES } from '../lib/utils';
 
 interface LoginScreenProps {
@@ -65,8 +66,13 @@ export function LoginScreen({ onSignIn, error }: LoginScreenProps) {
 
       {/* Right Sign-In Column */}
       <div className="lg:col-span-5 flex flex-col justify-between p-8 sm:p-12 lg:p-16">
-        <div className="lg:hidden">
-          <CyfoLogo />
+        <div className="flex items-center justify-between gap-3">
+          <div className="lg:hidden">
+            <CyfoLogo />
+          </div>
+          <div className="ml-auto">
+            <PWAInstallButton variant="login" />
+          </div>
         </div>
 
         <div className="max-w-sm w-full mx-auto my-auto py-12">

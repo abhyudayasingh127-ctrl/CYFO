@@ -8,6 +8,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
 import { Sidebar } from './components/Sidebar';
 import { CyfoLogo } from './components/CyfoLogo';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { AdminDashboard } from './pages/AdminDashboard';
 import { MemberDashboard } from './pages/MemberDashboard';
 import { MembersView } from './pages/MembersView';
@@ -240,6 +241,7 @@ function CyfoApp() {
             <span className="hidden md:inline text-xs font-medium text-slate-500 capitalize">
               {effectiveRole} view
             </span>
+            <PWAInstallButton variant="header" />
             <button
               type="button"
               onClick={() => setActivePage('notifications')}
