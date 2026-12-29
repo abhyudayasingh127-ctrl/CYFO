@@ -1,0 +1,802 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  FIELD_LIMITS,
+  type AppNotification,
+  type AttendanceMethod,
+  type AttendanceRecord,
+  type AuditLog,
+  type GymSettings,
+  type Member,
+  type MemberMedical,
+  type Membership,
+  type MembershipPlan,
+  type Payment,
+  type Trainer,
+  type UserProfile,
+  type UserRole,
+} from '../types/cyfo';
+import {
+  addDaysISO,
+  computeMembershipStatus,
+  currentTimeStr,
+  makeId,
+  makeMemberCode,
+  makeQrToken,
+  makeReceiptNumber,
+  makeTrainerCode,
+  sanitizeStr,
+  todayISO,
+} from './utils';
+
+export async function logAudit(
+  actor: UserProfile,
+  action: string,
+  module: string,
+  entityId: string,
+  details: string
+): Promise<void> {
+  const id = makeId('log');
+  const path = 'audit_logs';
+  try {
+    await setDoc(doc(db, path, id), {
+      id,
+      actorUid: actor.uid,
+      actorEmail: sanitizeStr(actor.email, FIELD_LIMITS.EMAIL_MAX),
+      actorRole: actor.role,
+      action: sanitizeStr(action, 80),
+      module: sanitizeStr(module, 48),
+      entityId: sanitizeStr(entityId, FIELD_LIMITS.ID_MAX),
+      details: sanitizeStr(details, FIELD_LIMITS.DETAILS_MAX),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.warn('Audit log write skipped:', error);
+  }
+}
+
+export async function syncUserProfile(): Promise<UserProfile | null> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || !fbUser.email) return null;
+
+  const uid = fbUser.uid;
+  const email = fbUser.email.toLowerCase();
+  const isOwnerEmail = email === BOOTSTRAPPED_ADMIN_EMAIL && fbUser.emailVerified;
+
+  try {
+    const userRef = doc(db, 'users', uid);
+    const snap = await getDoc(userRef);
+
+    if (!snap.exists()) {
+      const role: UserRole = isOwnerEmail ? 'admin' : 'member';
+      const profileData = {
+        uid,
+        email: sanitizeStr(email, FIELD_LIMITS.EMAIL_MAX),
+        displayName: sanitizeStr(fbUser.displayName || email.split('@')[0] || 'CYFO User', FIELD_LIMITS.NAME_MAX),
+        photoUrl: fbUser.photoURL ? sanitizeStr(fbUser.photoURL, 500) : '',
+        role,
+        status: 'active' as const,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      if (isOwnerEmail) {
+        const adminRef = doc(db, 'admins', uid);
+        const batch = writeBatch(db);
+        batch.set(adminRef, {
+          uid,
+          email: sanitizeStr(email, FIELD_LIMITS.EMAIL_MAX),
+          createdAt: serverTimestamp(),
+        });
+        batch.set(userRef, profileData);
+        await batch.commit();
+      } else {
+        await setDoc(userRef, profileData);
+      }
+
+      const fresh = await getDoc(userRef);
+      return fresh.data() as UserProfile;
+    }
+
+    const existing = snap.data() as UserProfile;
+    if (isOwnerEmail) {
+      const adminRef = doc(db, 'admins', uid);
+      const adminSnap = await getDoc(adminRef);
+      if (!adminSnap.exists()) {
+        await setDoc(adminRef, {
+          uid,
+          email: sanitizeStr(email, FIELD_LIMITS.EMAIL_MAX),
+          createdAt: serverTimestamp(),
+        });
+      }
+      if (existing.role !== 'admin') {
+        await updateDoc(userRef, {
+          role: 'admin',
+          updatedAt: serverTimestamp(),
+        });
+        return { ...existing, role: 'admin' };
+      }
+    }
+    return existing;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+export async function updateOwnUserProfile(uid: string, displayName: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      displayName: sanitizeStr(displayName, FIELD_LIMITS.NAME_MAX),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+// Scoped reads respecting RBAC & Firestore Enterprise quota limits
+export async function fetchWorkspaceData(user: UserProfile, effectiveRole: UserRole) {
+  const isAdminUser = user.role === 'admin';
+  const showAdminData = isAdminUser && effectiveRole !== 'member' && effectiveRole !== 'trainer';
+
+  const result = {
+    plans: [] as MembershipPlan[],
+    trainers: [] as Trainer[],
+    members: [] as Member[],
+    memberships: [] as Membership[],
+    attendance: [] as AttendanceRecord[],
+    payments: [] as Payment[],
+    notifications: [] as AppNotification[],
+    auditLogs: [] as AuditLog[],
+    settings: null as GymSettings | null,
+    seeded: false,
+  };
+
+  try {
+    const [plansSnap, trainersSnap, settingsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'membership_plans'), limit(50))),
+      getDocs(query(collection(db, 'trainers'), limit(50))),
+      getDoc(doc(db, 'gym_settings', 'main')),
+    ]);
+
+    result.plans = plansSnap.docs.map((d) => d.data() as MembershipPlan);
+    result.trainers = trainersSnap.docs.map((d) => d.data() as Trainer);
+    if (settingsSnap.exists()) {
+      result.settings = settingsSnap.data() as GymSettings;
+    }
+
+    if (isAdminUser) {
+      const [
+        membersSnap,
+        membershipsSnap,
+        attSnap,
+        paySnap,
+        notifSnap,
+        logSnap,
+        metaSnap,
+      ] = await Promise.all([
+        getDocs(query(collection(db, 'members'), limit(200))),
+        getDocs(query(collection(db, 'memberships'), limit(200))),
+        getDocs(query(collection(db, 'attendance'), orderBy('date', 'desc'), limit(250))),
+        getDocs(query(collection(db, 'payments'), orderBy('paymentDate', 'desc'), limit(200))),
+        getDocs(query(collection(db, 'notifications'), limit(100))),
+        getDocs(query(collection(db, 'audit_logs'), orderBy('createdAt', 'desc'), limit(100))),
+        getDoc(doc(db, 'meta', 'seed')),
+      ]);
+
+      result.members = membersSnap.docs.map((d) => d.data() as Member);
+      result.memberships = membershipsSnap.docs.map((d) => d.data() as Membership);
+      result.attendance = attSnap.docs.map((d) => d.data() as AttendanceRecord);
+      result.payments = paySnap.docs.map((d) => d.data() as Payment);
+      result.notifications = notifSnap.docs.map((d) => d.data() as AppNotification);
+      result.auditLogs = logSnap.docs.map((d) => d.data() as AuditLog);
+      result.seeded = metaSnap.exists() && Boolean(metaSnap.data()?.seeded);
+    } else if (user.role === 'trainer') {
+      const [membersSnap, attSnap, notifAllSnap] = await Promise.all([
+        getDocs(query(collection(db, 'members'), where('trainerUid', '==', user.uid), limit(100))),
+        getDocs(query(collection(db, 'attendance'), where('trainerUid', '==', user.uid), limit(200))),
+        getDocs(query(collection(db, 'notifications'), where('targetRole', '==', 'all'), limit(50))),
+      ]);
+      result.members = membersSnap.docs.map((d) => d.data() as Member);
+      result.attendance = attSnap.docs.map((d) => d.data() as AttendanceRecord);
+      result.notifications = notifAllSnap.docs.map((d) => d.data() as AppNotification);
+    } else {
+      const [membersSnap, membershipsSnap, attSnap, paySnap, notifAllSnap, notifMineSnap] =
+        await Promise.all([
+          getDocs(query(collection(db, 'members'), where('userUid', '==', user.uid), limit(5))),
+          getDocs(query(collection(db, 'memberships'), where('memberUserUid', '==', user.uid), limit(20))),
+          getDocs(query(collection(db, 'attendance'), where('memberUserUid', '==', user.uid), limit(100))),
+          getDocs(query(collection(db, 'payments'), where('memberUserUid', '==', user.uid), limit(50))),
+          getDocs(query(collection(db, 'notifications'), where('targetRole', '==', 'all'), limit(30))),
+          getDocs(query(collection(db, 'notifications'), where('targetMemberUid', '==', user.uid), limit(30))),
+        ]);
+      result.members = membersSnap.docs.map((d) => d.data() as Member);
+      result.memberships = membershipsSnap.docs.map((d) => d.data() as Membership);
+      result.attendance = attSnap.docs.map((d) => d.data() as AttendanceRecord);
+      result.payments = paySnap.docs.map((d) => d.data() as Payment);
+      const map = new Map<string, AppNotification>();
+      [...notifAllSnap.docs, ...notifMineSnap.docs].forEach((d) => map.set(d.id, d.data() as AppNotification));
+      result.notifications = Array.from(map.values());
+    }
+
+    // Recompute live status display cleanly without mutating DB on mount
+    const warnDays = result.settings?.expiryWarningDays ?? 7;
+    if (showAdminData || user.role !== 'admin') {
+      result.members = result.members.map((m) => ({
+        ...m,
+        status: m.status === 'inactive' ? 'inactive' : computeMembershipStatus(m.expiryDate, warnDays, false),
+      }));
+    }
+
+    return result;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'workspace');
+  }
+}
+
+// Members CRUD + restricted medical notes
+export async function saveMember(
+  actor: UserProfile,
+  input: {
+    existing?: Member;
+    fullName: string;
+    email: string;
+    mobile: string;
+    dob?: string;
+    address?: string;
+    emergencyContact?: string;
+    joiningDate: string;
+    plan: MembershipPlan;
+    startDate: string;
+    trainer?: Trainer;
+    fitnessGoals?: string;
+    photoUrl?: string;
+    userUid?: string;
+    medicalNotes?: string;
+    allergies?: string;
+    status?: Member['status'];
+  },
+  existingCount: number,
+  warningDays = 7
+): Promise<Member> {
+  const isEdit = Boolean(input.existing);
+  const id = input.existing?.id ?? makeId('mem');
+  const memberCode = input.existing?.memberCode ?? makeMemberCode(existingCount);
+  const qrToken = input.existing?.qrToken ?? makeQrToken();
+  const expiryDate = addDaysISO(input.startDate, input.plan.durationDays);
+  const status =
+    input.status === 'inactive'
+      ? 'inactive'
+      : computeMembershipStatus(expiryDate, warningDays, false);
+
+  const memberDoc: Record<string, unknown> = {
+    id,
+    memberCode,
+    userUid: sanitizeStr(input.userUid ?? input.existing?.userUid ?? '', FIELD_LIMITS.ID_MAX),
+    fullName: sanitizeStr(input.fullName, FIELD_LIMITS.NAME_MAX),
+    photoUrl: sanitizeStr(input.photoUrl ?? input.existing?.photoUrl ?? '', 500),
+    mobile: sanitizeStr(input.mobile, FIELD_LIMITS.PHONE_MAX),
+    email: sanitizeStr(input.email.toLowerCase(), FIELD_LIMITS.EMAIL_MAX),
+    dob: sanitizeStr(input.dob ?? '', 10),
+    address: sanitizeStr(input.address ?? '', FIELD_LIMITS.ADDRESS_MAX),
+    emergencyContact: sanitizeStr(input.emergencyContact ?? '', 120),
+    joiningDate: input.joiningDate,
+    planId: input.plan.id,
+    planName: sanitizeStr(input.plan.name, FIELD_LIMITS.PLAN_NAME_MAX),
+    startDate: input.startDate,
+    expiryDate,
+    status,
+    trainerId: sanitizeStr(input.trainer?.id ?? '', FIELD_LIMITS.ID_MAX),
+    trainerUid: sanitizeStr(input.trainer?.userUid ?? '', FIELD_LIMITS.ID_MAX),
+    trainerName: sanitizeStr(input.trainer?.fullName ?? '', FIELD_LIMITS.NAME_MAX),
+    fitnessGoals: sanitizeStr(input.fitnessGoals ?? '', FIELD_LIMITS.GOALS_MAX),
+    qrToken,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (isEdit) {
+      await updateDoc(doc(db, 'members', id), memberDoc);
+    } else {
+      memberDoc.createdAt = serverTimestamp();
+      await setDoc(doc(db, 'members', id), memberDoc);
+
+      // Record initial membership history
+      const msId = makeId('ms');
+      await setDoc(doc(db, 'memberships', msId), {
+        id: msId,
+        memberId: id,
+        memberCode,
+        memberName: memberDoc.fullName,
+        memberUserUid: memberDoc.userUid || '',
+        planId: input.plan.id,
+        planName: input.plan.name,
+        price: input.plan.price,
+        startDate: input.startDate,
+        endDate: expiryDate,
+        status: status === 'inactive' ? 'expired' : status,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      // Notify admins about new registration
+      await createNotification({
+        title: `New member: ${memberDoc.fullName}`,
+        message: `${memberCode} enrolled in ${input.plan.name} through ${expiryDate}.`,
+        type: 'new_member',
+        targetRole: 'admin',
+      });
+    }
+
+    if (input.medicalNotes !== undefined || input.allergies !== undefined) {
+      await setDoc(doc(db, 'members', id, 'private', 'medical'), {
+        memberId: id,
+        medicalNotes: sanitizeStr(input.medicalNotes ?? '', FIELD_LIMITS.MEDICAL_MAX),
+        allergies: sanitizeStr(input.allergies ?? '', FIELD_LIMITS.ALLERGIES_MAX),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await logAudit(
+      actor,
+      isEdit ? 'Updated member' : 'Registered member',
+      'members',
+      id,
+      `${memberDoc.fullName} (${memberCode}) · ${input.plan.name}`
+    );
+
+    const saved = await getDoc(doc(db, 'members', id));
+    return saved.data() as Member;
+  } catch (error) {
+    handleFirestoreError(error, isEdit ? OperationType.UPDATE : OperationType.CREATE, `members/${id}`);
+  }
+}
+
+export async function fetchMemberMedical(memberId: string): Promise<MemberMedical | null> {
+  try {
+    const snap = await getDoc(doc(db, 'members', memberId, 'private', 'medical'));
+    return snap.exists() ? (snap.data() as MemberMedical) : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `members/${memberId}/private/medical`);
+  }
+}
+
+export async function deleteMember(actor: UserProfile, member: Member): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'members', member.id));
+    await logAudit(actor, 'Deleted member', 'members', member.id, `${member.fullName} (${member.memberCode})`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `members/${member.id}`);
+  }
+}
+
+export async function toggleMemberActive(actor: UserProfile, member: Member): Promise<void> {
+  const nextStatus = member.status === 'inactive' ? computeMembershipStatus(member.expiryDate, 7, false) : 'inactive';
+  try {
+    await updateDoc(doc(db, 'members', member.id), {
+      status: nextStatus,
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(actor, nextStatus === 'inactive' ? 'Deactivated member' : 'Reactivated member', 'members', member.id, member.memberCode);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `members/${member.id}`);
+  }
+}
+
+// Trainers CRUD
+export async function saveTrainer(
+  actor: UserProfile,
+  input: {
+    existing?: Trainer;
+    fullName: string;
+    email: string;
+    mobile: string;
+    specialization: string;
+    schedule: string;
+    shift: Trainer['shift'];
+    status: 'active' | 'inactive';
+    photoUrl?: string;
+    userUid?: string;
+    joinedDate: string;
+    rating?: number;
+  },
+  existingCount: number
+): Promise<void> {
+  const isEdit = Boolean(input.existing);
+  const id = input.existing?.id ?? makeId('trn');
+  const payload: Record<string, unknown> = {
+    id,
+    trainerCode: input.existing?.trainerCode ?? makeTrainerCode(existingCount),
+    userUid: sanitizeStr(input.userUid ?? input.existing?.userUid ?? '', FIELD_LIMITS.ID_MAX),
+    fullName: sanitizeStr(input.fullName, FIELD_LIMITS.NAME_MAX),
+    photoUrl: sanitizeStr(input.photoUrl ?? input.existing?.photoUrl ?? '', 500),
+    email: sanitizeStr(input.email.toLowerCase(), FIELD_LIMITS.EMAIL_MAX),
+    mobile: sanitizeStr(input.mobile, FIELD_LIMITS.PHONE_MAX),
+    specialization: sanitizeStr(input.specialization, 120),
+    schedule: sanitizeStr(input.schedule, FIELD_LIMITS.SCHEDULE_MAX),
+    shift: input.shift,
+    status: input.status,
+    joinedDate: input.joinedDate,
+    attendanceCount: input.existing?.attendanceCount ?? 0,
+    lastCheckInDate: input.existing?.lastCheckInDate ?? '',
+    rating: Math.min(5, Math.max(0, Number(input.rating ?? input.existing?.rating ?? 4.8))),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    if (isEdit) {
+      await updateDoc(doc(db, 'trainers', id), payload);
+    } else {
+      payload.createdAt = serverTimestamp();
+      await setDoc(doc(db, 'trainers', id), payload);
+    }
+    await logAudit(actor, isEdit ? 'Updated trainer' : 'Added trainer', 'trainers', id, `${payload.fullName}`);
+  } catch (error) {
+    handleFirestoreError(error, isEdit ? OperationType.UPDATE : OperationType.CREATE, `trainers/${id}`);
+  }
+}
+
+export async function markTrainerAttendance(actor: UserProfile, trainer: Trainer): Promise<'marked' | 'duplicate'> {
+  const today = todayISO();
+  if (trainer.lastCheckInDate === today) return 'duplicate';
+  try {
+    await updateDoc(doc(db, 'trainers', trainer.id), {
+      attendanceCount: (trainer.attendanceCount ?? 0) + 1,
+      lastCheckInDate: today,
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(actor, 'Trainer check-in', 'trainers', trainer.id, `${trainer.fullName} checked in ${today}`);
+    return 'marked';
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `trainers/${trainer.id}`);
+  }
+}
+
+export async function deleteTrainer(actor: UserProfile, trainer: Trainer): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'trainers', trainer.id));
+    await logAudit(actor, 'Deleted trainer', 'trainers', trainer.id, trainer.fullName);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `trainers/${trainer.id}`);
+  }
+}
+
+// Plans CRUD
+export async function savePlan(
+  actor: UserProfile,
+  input: {
+    existing?: MembershipPlan;
+    name: string;
+    durationDays: number;
+    price: number;
+    benefits: string;
+    category: MembershipPlan['category'];
+    isActive: boolean;
+  }
+): Promise<void> {
+  const isEdit = Boolean(input.existing);
+  const id = input.existing?.id ?? makeId('plan');
+  const payload: Record<string, unknown> = {
+    id,
+    name: sanitizeStr(input.name, FIELD_LIMITS.PLAN_NAME_MAX),
+    durationDays: Math.max(1, Math.min(3650, Math.round(input.durationDays))),
+    price: Math.max(0, Math.min(1000000, Number(input.price))),
+    benefits: sanitizeStr(input.benefits, FIELD_LIMITS.BENEFITS_MAX),
+    category: input.category,
+    isActive: input.isActive,
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    if (isEdit) {
+      await updateDoc(doc(db, 'membership_plans', id), payload);
+    } else {
+      payload.createdAt = serverTimestamp();
+      await setDoc(doc(db, 'membership_plans', id), payload);
+    }
+    await logAudit(actor, isEdit ? 'Updated plan' : 'Created plan', 'memberships', id, `${payload.name}`);
+  } catch (error) {
+    handleFirestoreError(error, isEdit ? OperationType.UPDATE : OperationType.CREATE, `membership_plans/${id}`);
+  }
+}
+
+export async function deletePlan(actor: UserProfile, plan: MembershipPlan): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'membership_plans', plan.id));
+    await logAudit(actor, 'Deleted plan', 'memberships', plan.id, plan.name);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `membership_plans/${plan.id}`);
+  }
+}
+
+// Renew membership
+export async function renewMemberPlan(
+  actor: UserProfile,
+  member: Member,
+  plan: MembershipPlan,
+  startDate: string,
+  warningDays = 7
+): Promise<void> {
+  const endDate = addDaysISO(startDate, plan.durationDays);
+  const status = computeMembershipStatus(endDate, warningDays, false);
+  const msId = makeId('ms');
+  try {
+    await updateDoc(doc(db, 'members', member.id), {
+      planId: plan.id,
+      planName: plan.name,
+      startDate,
+      expiryDate: endDate,
+      status,
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(doc(db, 'memberships', msId), {
+      id: msId,
+      memberId: member.id,
+      memberCode: member.memberCode,
+      memberName: member.fullName,
+      memberUserUid: member.userUid ?? '',
+      planId: plan.id,
+      planName: plan.name,
+      price: plan.price,
+      startDate,
+      endDate,
+      status: status === 'inactive' ? 'active' : status,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(actor, 'Renewed membership', 'memberships', member.id, `${member.memberCode} · ${plan.name} → ${endDate}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `members/${member.id}`);
+  }
+}
+
+// Attendance Check-In / Check-Out (deterministic doc ID prevents duplicate same-day check-in)
+export async function recordCheckIn(
+  actor: UserProfile,
+  member: Member,
+  method: AttendanceMethod,
+  date = todayISO()
+): Promise<{ status: 'checked_in' | 'duplicate' | 'expired' | 'inactive'; record?: AttendanceRecord }> {
+  const liveStatus = member.status === 'inactive' ? 'inactive' : computeMembershipStatus(member.expiryDate, 7, false);
+  if (liveStatus === 'inactive') return { status: 'inactive' };
+  if (liveStatus === 'expired') return { status: 'expired' };
+
+  const id = `${member.id}_${date}`;
+  const ref = doc(db, 'attendance', id);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists() && existing.data()?.status === 'present') {
+      return { status: 'duplicate', record: existing.data() as AttendanceRecord };
+    }
+    const checkInTime = currentTimeStr();
+    const payload = {
+      id,
+      memberId: member.id,
+      memberCode: member.memberCode,
+      memberName: member.fullName,
+      memberUserUid: member.userUid ?? '',
+      trainerId: member.trainerId ?? '',
+      trainerUid: member.trainerUid ?? '',
+      date,
+      checkInTime,
+      checkOutTime: '',
+      method,
+      status: 'present' as const,
+      recordedBy: actor.displayName || actor.email,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(ref, payload);
+    await logAudit(actor, 'Member check-in', 'attendance', id, `${member.memberCode} via ${method.toUpperCase()} at ${checkInTime}`);
+    const saved = await getDoc(ref);
+    return { status: 'checked_in', record: saved.data() as AttendanceRecord };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `attendance/${id}`);
+  }
+}
+
+export async function recordCheckOut(actor: UserProfile, record: AttendanceRecord): Promise<void> {
+  const outTime = currentTimeStr();
+  try {
+    await updateDoc(doc(db, 'attendance', record.id), {
+      checkOutTime: outTime,
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(actor, 'Member check-out', 'attendance', record.id, `${record.memberCode} at ${outTime}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `attendance/${record.id}`);
+  }
+}
+
+export async function markMemberAbsent(actor: UserProfile, member: Member, date = todayISO()): Promise<void> {
+  const id = `${member.id}_${date}`;
+  try {
+    await setDoc(doc(db, 'attendance', id), {
+      id,
+      memberId: member.id,
+      memberCode: member.memberCode,
+      memberName: member.fullName,
+      memberUserUid: member.userUid ?? '',
+      trainerId: member.trainerId ?? '',
+      trainerUid: member.trainerUid ?? '',
+      date,
+      checkInTime: '',
+      checkOutTime: '',
+      method: actor.role === 'trainer' ? 'trainer' : 'admin',
+      status: 'absent',
+      recordedBy: actor.displayName || actor.email,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(actor, 'Marked absent', 'attendance', id, `${member.memberCode} on ${date}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `attendance/${id}`);
+  }
+}
+
+// Payments (only Admin can mark verified)
+export async function recordPayment(
+  actor: UserProfile,
+  input: {
+    member: Member;
+    planId?: string;
+    planName: string;
+    amount: number;
+    paymentDate: string;
+    method: Payment['method'];
+    transactionRef: string;
+    status: Payment['status'];
+    notes?: string;
+  }
+): Promise<Payment> {
+  const id = makeId('pay');
+  const receiptNumber = makeReceiptNumber();
+  const finalStatus: Payment['status'] = actor.role === 'admin' ? input.status : 'pending';
+  const payload = {
+    id,
+    receiptNumber,
+    memberId: input.member.id,
+    memberCode: input.member.memberCode,
+    memberName: input.member.fullName,
+    memberUserUid: input.member.userUid ?? '',
+    planId: input.planId ?? input.member.planId,
+    planName: sanitizeStr(input.planName, FIELD_LIMITS.PLAN_NAME_MAX),
+    amount: Number(input.amount),
+    paymentDate: input.paymentDate,
+    method: input.method,
+    transactionRef: sanitizeStr(input.transactionRef || 'MANUAL', FIELD_LIMITS.TX_REF_MAX),
+    status: finalStatus,
+    verifiedBy: finalStatus === 'verified' ? sanitizeStr(actor.displayName || actor.email, FIELD_LIMITS.ID_MAX) : '',
+    notes: sanitizeStr(input.notes ?? '', FIELD_LIMITS.NOTES_MAX),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'payments', id), payload);
+    if (finalStatus === 'verified') {
+      await createNotification({
+        title: `Payment verified · ${receiptNumber}`,
+        message: `${input.member.fullName} paid ${input.amount} for ${input.planName}.`,
+        type: 'payment_success',
+        targetRole: 'member',
+        targetMemberUid: input.member.userUid ?? '',
+        targetMemberId: input.member.id,
+      });
+    }
+    await logAudit(actor, `Recorded payment (${finalStatus})`, 'payments', id, `${receiptNumber} · ${input.member.memberCode} · ${input.amount}`);
+    const saved = await getDoc(doc(db, 'payments', id));
+    return saved.data() as Payment;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `payments/${id}`);
+  }
+}
+
+export async function confirmPaymentStatus(
+  actor: UserProfile,
+  payment: Payment,
+  nextStatus: 'verified' | 'failed'
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'payments', payment.id), {
+      status: nextStatus,
+      verifiedBy: nextStatus === 'verified' ? sanitizeStr(actor.displayName || actor.email, FIELD_LIMITS.ID_MAX) : '',
+      updatedAt: serverTimestamp(),
+    });
+    if (nextStatus === 'verified') {
+      await createNotification({
+        title: `Payment confirmed · ${payment.receiptNumber}`,
+        message: `Your payment of ${payment.amount} for ${payment.planName} has been verified.`,
+        type: 'payment_success',
+        targetRole: 'member',
+        targetMemberUid: payment.memberUserUid ?? '',
+        targetMemberId: payment.memberId,
+      });
+    }
+    await logAudit(actor, `Payment ${nextStatus}`, 'payments', payment.id, `${payment.receiptNumber} · ${payment.memberCode}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `payments/${payment.id}`);
+  }
+}
+
+// Notifications
+export async function createNotification(input: {
+  title: string;
+  message: string;
+  type: AppNotification['type'];
+  targetRole: AppNotification['targetRole'];
+  targetMemberUid?: string;
+  targetMemberId?: string;
+}): Promise<void> {
+  const id = makeId('ntf');
+  try {
+    await setDoc(doc(db, 'notifications', id), {
+      id,
+      title: sanitizeStr(input.title, FIELD_LIMITS.NOTIF_TITLE_MAX),
+      message: sanitizeStr(input.message, FIELD_LIMITS.NOTIF_MSG_MAX),
+      type: input.type,
+      targetRole: input.targetRole,
+      targetMemberUid: sanitizeStr(input.targetMemberUid ?? '', FIELD_LIMITS.ID_MAX),
+      targetMemberId: sanitizeStr(input.targetMemberId ?? '', FIELD_LIMITS.ID_MAX),
+      isRead: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `notifications/${id}`);
+  }
+}
+
+export async function markNotificationRead(notifId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'notifications', notifId), {
+      isRead: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `notifications/${notifId}`);
+  }
+}
+
+export async function deleteNotification(notifId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'notifications', notifId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `notifications/${notifId}`);
+  }
+}
+
+// Gym Settings
+export async function saveGymSettings(actor: UserProfile, settings: Omit<GymSettings, 'id' | 'updatedAt'>): Promise<void> {
+  try {
+    await setDoc(doc(db, 'gym_settings', 'main'), {
+      id: 'main',
+      gymName: sanitizeStr(settings.gymName, 80),
+      tagline: sanitizeStr(settings.tagline, FIELD_LIMITS.TAGLINE_MAX),
+      phone: sanitizeStr(settings.phone, 32),
+      email: sanitizeStr(settings.email, FIELD_LIMITS.EMAIL_MAX),
+      address: sanitizeStr(settings.address, FIELD_LIMITS.ADDRESS_MAX),
+      currency: sanitizeStr(settings.currency, 8),
+      expiryWarningDays: Math.min(90, Math.max(1, Math.round(settings.expiryWarningDays))),
+      whatsappEnabled: settings.whatsappEnabled,
+      whatsappNumber: sanitizeStr(settings.whatsappNumber ?? '', 32),
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(actor, 'Updated gym settings', 'settings', 'main', settings.gymName);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'gym_settings/main');
+  }
+}

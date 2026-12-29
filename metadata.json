@@ -1,0 +1,6 @@
+{
+  "name": "CYFO – Smart Gym Management",
+  "description": "Train Smart. Track Progress. Stay Strong. Complete gym management platform for members, trainers, QR attendance, fees, memberships, notifications, and reports.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

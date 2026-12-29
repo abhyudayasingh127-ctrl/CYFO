@@ -1,0 +1,451 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Html5Qrcode } from 'html5-qrcode';
+import { QRCodeSVG } from 'qrcode.react';
+import { Camera, CameraOff, Search, LogIn, LogOut, UserX } from 'lucide-react';
+import type { AttendanceRecord, Member, UserProfile, UserRole } from '../types/cyfo';
+import { markMemberAbsent, recordCheckIn, recordCheckOut } from '../lib/db';
+import {
+  buildMemberQrPayload,
+  formatDateShort,
+  getStatusMeta,
+  parseMemberQrPayload,
+  todayISO,
+} from '../lib/utils';
+
+interface AttendanceViewProps {
+  user: UserProfile;
+  effectiveRole: UserRole;
+  members: Member[];
+  attendance: AttendanceRecord[];
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string, tone?: 'success' | 'error') => void;
+}
+
+export function AttendanceView({
+  user,
+  effectiveRole,
+  members,
+  attendance,
+  onRefresh,
+  onToast,
+}: AttendanceViewProps) {
+  const [selectedDate, setSelectedDate] = useState(todayISO());
+  const [search, setSearch] = useState('');
+  const [qrInput, setQrInput] = useState('');
+  const [scannerActive, setScannerActive] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [scanFeedback, setScanFeedback] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+  const scannerRef = useRef<Html5Qrcode | null>(null);
+
+  const isStaff = effectiveRole === 'admin' || effectiveRole === 'trainer';
+  const monthPrefix = selectedDate.slice(0, 7);
+
+  const todayRecordsByMember = useMemo(() => {
+    const map = new Map<string, AttendanceRecord>();
+    attendance.filter((a) => a.date === selectedDate).forEach((a) => map.set(a.memberId, a));
+    return map;
+  }, [attendance, selectedDate]);
+
+  const monthStats = useMemo(() => {
+    const monthRecs = attendance.filter((a) => a.date.startsWith(monthPrefix));
+    const present = monthRecs.filter((a) => a.status === 'present').length;
+    const absent = monthRecs.filter((a) => a.status === 'absent').length;
+    const total = present + absent;
+    const pct = total > 0 ? Math.round((present / total) * 100) : 0;
+    const todayPresent = attendance.filter((a) => a.date === selectedDate && a.status === 'present').length;
+    return { present, absent, pct, todayPresent };
+  }, [attendance, monthPrefix, selectedDate]);
+
+  const filteredMembers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return members.filter((m) => {
+      if (!q) return true;
+      return (
+        m.fullName.toLowerCase().includes(q) ||
+        m.memberCode.toLowerCase().includes(q) ||
+        m.qrToken.toLowerCase().includes(q)
+      );
+    });
+  }, [members, search]);
+
+  const processQrPayload = async (raw: string) => {
+    const parsed = parseMemberQrPayload(raw);
+    const trimmed = raw.trim();
+    const matched = parsed
+      ? members.find((m) => m.id === parsed.memberId && m.qrToken === parsed.qrToken)
+      : members.find(
+          (m) =>
+            m.memberCode.toLowerCase() === trimmed.toLowerCase() ||
+            m.qrToken.toLowerCase() === trimmed.toLowerCase()
+        );
+
+    if (!matched) {
+      setScanFeedback({ tone: 'err', text: 'QR code not recognized. Verify the member pass and retry.' });
+      return;
+    }
+
+    const res = await recordCheckIn(user, matched, 'qr', selectedDate);
+    if (res.status === 'expired') {
+      setScanFeedback({ tone: 'err', text: `${matched.fullName} (${matched.memberCode}) membership expired on ${formatDateShort(matched.expiryDate)}. Renewal required.` });
+    } else if (res.status === 'inactive') {
+      setScanFeedback({ tone: 'err', text: `${matched.fullName} is currently deactivated.` });
+    } else if (res.status === 'duplicate') {
+      setScanFeedback({ tone: 'warn', text: `${matched.fullName} is already checked in today at ${res.record?.checkInTime}.` });
+    } else {
+      setScanFeedback({ tone: 'ok', text: `Checked in ${matched.fullName} (${matched.memberCode}) · Plan valid through ${formatDateShort(matched.expiryDate)}.` });
+      await onRefresh();
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (scannerRef.current?.isScanning) {
+        void scannerRef.current.stop().catch(() => {});
+      }
+    };
+  }, []);
+
+  const toggleScanner = async () => {
+    if (scannerActive && scannerRef.current) {
+      await scannerRef.current.stop().catch(() => {});
+      setScannerActive(false);
+      return;
+    }
+    try {
+      setScannerActive(true);
+      setScanFeedback(null);
+      setTimeout(async () => {
+        try {
+          const qr = new Html5Qrcode('cyfo-qr-reader');
+          scannerRef.current = qr;
+          await qr.start(
+            { facingMode: 'environment' },
+            { fps: 8, qrbox: { width: 220, height: 220 } },
+            (decoded) => {
+              void qr.stop().catch(() => {});
+              setScannerActive(false);
+              void processQrPayload(decoded);
+            },
+            () => {}
+          );
+        } catch {
+          setScannerActive(false);
+          setScanFeedback({
+            tone: 'warn',
+            text: 'Camera unavailable in this browser. Paste the QR payload or member code below to verify.',
+          });
+        }
+      }, 100);
+    } catch {
+      setScannerActive(false);
+    }
+  };
+
+  const handleManualCheckIn = async (m: Member) => {
+    setBusyId(m.id);
+    try {
+      const res = await recordCheckIn(
+        user,
+        m,
+        effectiveRole === 'trainer' ? 'trainer' : 'admin',
+        selectedDate
+      );
+      if (res.status === 'expired') {
+        onToast(`${m.fullName}'s membership is expired.`, 'error');
+      } else if (res.status === 'inactive') {
+        onToast(`${m.fullName} is inactive.`, 'error');
+      } else if (res.status === 'duplicate') {
+        onToast(`${m.fullName} is already checked in on ${selectedDate}.`, 'error');
+      } else {
+        await onRefresh();
+        onToast(`${m.fullName} checked in.`);
+      }
+    } catch {
+      onToast('Could not record check-in.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCheckOut = async (rec: AttendanceRecord) => {
+    setBusyId(rec.memberId);
+    try {
+      await recordCheckOut(user, rec);
+      await onRefresh();
+      onToast(`${rec.memberName} checked out.`);
+    } catch {
+      onToast('Could not record check-out.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleAbsent = async (m: Member) => {
+    setBusyId(m.id);
+    try {
+      await markMemberAbsent(user, m, selectedDate);
+      await onRefresh();
+      onToast(`${m.fullName} marked absent.`);
+    } catch {
+      onToast('Could not mark absent.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Member self-view
+  if (!isStaff) {
+    const myMember = members[0];
+    const myAttendance = attendance.slice().sort((a, b) => b.date.localeCompare(a.date));
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            My Attendance & QR Pass
+          </h1>
+          <p className="text-sm text-slate-500 mt-0.5">
+            Present your pass at the CYFO desk for instant check-in.
+          </p>
+        </div>
+
+        {myMember && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 flex flex-col sm:flex-row items-center gap-6">
+            <div className="p-3 bg-white rounded-xl border border-slate-200">
+              <QRCodeSVG value={buildMemberQrPayload(myMember.id, myMember.qrToken)} size={140} />
+            </div>
+            <div className="text-center sm:text-left space-y-1.5">
+              <p className="font-display text-lg font-bold text-slate-900 dark:text-white">{myMember.fullName}</p>
+              <p className="font-mono text-xs text-slate-500">{myMember.memberCode} · {myMember.qrToken}</p>
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                {myMember.planName} · Valid through {formatDateShort(myMember.expiryDate)}
+              </p>
+              <p className={`text-xs font-semibold ${getStatusMeta(myMember.status).colorClass}`}>
+                {getStatusMeta(myMember.status).label}
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+              Attendance history
+            </h2>
+          </div>
+          {myAttendance.length === 0 ? (
+            <p className="p-8 text-sm text-slate-500 text-center">No check-ins recorded yet.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 dark:bg-slate-900/60 text-xs text-slate-500">
+                  <tr>
+                    <th className="text-left px-5 py-3">Date</th>
+                    <th className="text-left px-4 py-3">Check-in</th>
+                    <th className="text-left px-4 py-3">Check-out</th>
+                    <th className="text-left px-4 py-3">Method</th>
+                    <th className="text-right px-5 py-3">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {myAttendance.map((a) => (
+                    <tr key={a.id}>
+                      <td className="px-5 py-3 font-mono tabular-nums">{a.date}</td>
+                      <td className="px-4 py-3 font-mono tabular-nums">{a.checkInTime || '—'}</td>
+                      <td className="px-4 py-3 font-mono tabular-nums">{a.checkOutTime || '—'}</td>
+                      <td className="px-4 py-3 uppercase text-xs text-slate-500">{a.method}</td>
+                      <td className={`px-5 py-3 text-right text-xs font-semibold ${getStatusMeta(a.status).colorClass}`}>
+                        {getStatusMeta(a.status).label}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            Attendance & QR Check-In
+          </h1>
+          <p className="text-sm text-slate-500 mt-0.5 tabular-nums">
+            {monthStats.todayPresent} present on {formatDateShort(selectedDate)} · {monthStats.pct}% monthly rate
+          </p>
+        </div>
+        <div className="flex items-center gap-2.5">
+          <input
+            type="date"
+            value={selectedDate}
+            onChange={(e) => setSelectedDate(e.target.value)}
+            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F172A] text-sm font-mono text-slate-900 dark:text-white"
+          />
+          <button
+            type="button"
+            onClick={() => void toggleScanner()}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+              scannerActive
+                ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                : 'bg-blue-600 hover:bg-blue-500 text-white'
+            }`}
+          >
+            {scannerActive ? <CameraOff className="w-4 h-4" /> : <Camera className="w-4 h-4" />}
+            {scannerActive ? 'Stop scanner' : 'Scan QR'}
+          </button>
+        </div>
+      </div>
+
+      {/* QR Scanner & Verification Strip */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-5 space-y-4">
+        <div className="flex flex-col md:flex-row gap-3">
+          <input
+            type="text"
+            value={qrInput}
+            onChange={(e) => setQrInput(e.target.value)}
+            placeholder="Scan or paste QR code (e.g. CYFO:mem_1001:AARAV1001X or CYFO-1001)"
+            className="flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-white placeholder:text-slate-400"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              if (!qrInput.trim()) return;
+              void processQrPayload(qrInput);
+              setQrInput('');
+            }}
+            className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-cyan-600 hover:bg-slate-800 dark:hover:bg-cyan-500 text-white text-sm font-medium whitespace-nowrap"
+          >
+            Verify & Check-In
+          </button>
+        </div>
+
+        {scannerActive && (
+          <div className="max-w-sm mx-auto rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700">
+            <div id="cyfo-qr-reader" className="w-full" />
+          </div>
+        )}
+
+        {scanFeedback && (
+          <div
+            className={`rounded-lg px-4 py-3 text-sm border ${
+              scanFeedback.tone === 'ok'
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : scanFeedback.tone === 'warn'
+                ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+            }`}
+          >
+            {scanFeedback.text}
+          </div>
+        )}
+      </div>
+
+      {/* Member Daily Roster */}
+      <div className="relative max-w-sm">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+        <input
+          type="text"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search member ID or name"
+          className="w-full pl-9 pr-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] text-sm text-slate-900 dark:text-white"
+        />
+      </div>
+
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
+        {filteredMembers.length === 0 ? (
+          <p className="p-10 text-center text-sm text-slate-500">No members available for attendance.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                <tr>
+                  <th className="text-left px-5 py-3">Member</th>
+                  <th className="text-left px-4 py-3">Membership</th>
+                  <th className="text-left px-4 py-3">Times</th>
+                  <th className="text-left px-4 py-3">Status</th>
+                  <th className="text-right px-5 py-3">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                {filteredMembers.map((m) => {
+                  const rec = todayRecordsByMember.get(m.id);
+                  const memSt = getStatusMeta(m.status);
+                  const busy = busyId === m.id;
+                  return (
+                    <tr key={m.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-5 py-3">
+                        <p className="font-medium text-slate-900 dark:text-white">{m.fullName}</p>
+                        <p className="text-xs font-mono text-slate-500">{m.memberCode}</p>
+                      </td>
+                      <td className="px-4 py-3">
+                        <p className="text-xs text-slate-700 dark:text-slate-300">{m.planName}</p>
+                        <p className={`text-xs font-medium ${memSt.colorClass}`}>{memSt.label}</p>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300">
+                        {rec ? `${rec.checkInTime || '—'} → ${rec.checkOutTime || 'In'}` : '—'}
+                      </td>
+                      <td className="px-4 py-3">
+                        {rec ? (
+                          <span className={`text-xs font-semibold ${getStatusMeta(rec.status).colorClass}`}>
+                            {getStatusMeta(rec.status).label} · {rec.method.toUpperCase()}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-slate-400">Not marked</span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          {!rec && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy || m.status === 'expired' || m.status === 'inactive'}
+                                onClick={() => void handleManualCheckIn(m)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap"
+                              >
+                                <LogIn className="w-3.5 h-3.5" />
+                                Check in
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleAbsent(m)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                              >
+                                <UserX className="w-3.5 h-3.5" />
+                                Absent
+                              </button>
+                            </>
+                          )}
+                          {rec && rec.status === 'present' && !rec.checkOutTime && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleCheckOut(rec)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-cyan-500/40 text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/10 text-xs font-medium whitespace-nowrap"
+                            >
+                              <LogOut className="w-3.5 h-3.5" />
+                              Check out
+                            </button>
+                          )}
+                          {rec && rec.status === 'present' && rec.checkOutTime && (
+                            <span className="text-xs text-slate-400">Complete</span>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

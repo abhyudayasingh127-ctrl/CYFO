@@ -1,0 +1,18 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="cyfoIconGrad" x1="90" y1="90" x2="420" y2="420" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3B82F6" />
+      <stop offset="1" stop-color="#06B6D4" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#080C14" />
+  <path
+    d="M340 165L296 122H192L116 198V314L192 390H296L340 347L302 309L276 335H214L170 291V221L214 177H276L302 203L340 165Z"
+    fill="url(#cyfoIconGrad)"
+  />
+  <rect x="220" y="241" width="160" height="30" rx="12" fill="#E2F4FF" />
+  <rect x="210" y="210" width="28" height="92" rx="10" fill="url(#cyfoIconGrad)" />
+  <rect x="192" y="226" width="16" height="60" rx="6" fill="#06B6D4" />
+  <rect x="342" y="210" width="28" height="92" rx="10" fill="url(#cyfoIconGrad)" />
+  <rect x="372" y="226" width="16" height="60" rx="6" fill="#3B82F6" />
+</svg>
