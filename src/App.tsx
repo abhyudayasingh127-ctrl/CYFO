@@ -5,7 +5,6 @@ import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
   authenticateMemberByIdPassword,
   fetchWorkspaceData,
-  registerMemberSelf,
   syncUserProfile,
   verifyLocalOwnerPassword,
 } from './lib/db';
@@ -48,6 +47,7 @@ function CyfoApp() {
   const [isLocalMode, setIsLocalMode] = useState(true);
   const [rolePreview, setRolePreview] = useState<UserRole | null>(null);
   const [activePage, setActivePage] = useState<NavPage>('dashboard');
+  const [autoOpenCreateMember, setAutoOpenCreateMember] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [globalQuery, setGlobalQuery] = useState('');
@@ -154,20 +154,9 @@ function CyfoApp() {
     setUser(memberUser);
   };
 
-  const handleMemberRegister = async (input: {
-    fullName: string;
-    mobile: string;
-    memberCode: string;
-    password: string;
-    confirmPassword: string;
-  }) => {
-    setAuthError(null);
-    const { user: memberUser } = await registerMemberSelf(input);
-    setIsLocalMode(true);
-    setRolePreview(null);
-    setActivePage('dashboard');
-    setUser(memberUser);
-    showToast('Registration complete! You can now mark your attendance.');
+  const handleGenerateNewMember = () => {
+    setAutoOpenCreateMember(true);
+    setActivePage('members');
   };
 
   const handleOwnerPasswordSignIn = async (password: string) => {
@@ -257,7 +246,6 @@ function CyfoApp() {
     return (
       <LoginScreen
         onMemberSignIn={handleMemberSignIn}
-        onMemberRegister={handleMemberRegister}
         onOwnerPasswordSignIn={handleOwnerPasswordSignIn}
         error={authError}
       />
@@ -376,6 +364,7 @@ function CyfoApp() {
                       seeding={seeding}
                       onSeed={handleSeed}
                       onNavigate={setActivePage}
+                      onGenerateMember={handleGenerateNewMember}
                       dark={dark}
                     />
                   )}
@@ -415,6 +404,9 @@ function CyfoApp() {
                       attendance={attendance}
                       warningDays={settings?.expiryWarningDays ?? 7}
                       globalQuery={globalQuery}
+                      currency={settings?.currency ?? 'INR'}
+                      autoOpenCreate={autoOpenCreateMember}
+                      onAutoOpenHandled={() => setAutoOpenCreateMember(false)}
                       onRefresh={refreshData}
                       onToast={showToast}
                     />

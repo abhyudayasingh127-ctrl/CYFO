@@ -36,6 +36,7 @@ interface AdminDashboardProps {
   seeding: boolean;
   onSeed: () => Promise<void>;
   onNavigate: (page: NavPage) => void;
+  onGenerateMember?: () => void;
   dark: boolean;
 }
 
@@ -49,6 +50,7 @@ export function AdminDashboard({
   seeding,
   onSeed,
   onNavigate,
+  onGenerateMember,
   dark,
 }: AdminDashboardProps) {
   const today = todayISO();
@@ -193,11 +195,11 @@ export function AdminDashboard({
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('members')}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium transition-colors whitespace-nowrap"
+            onClick={() => (onGenerateMember ? onGenerateMember() : onNavigate('members'))}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white text-xs sm:text-sm font-bold tracking-wide shadow-lg shadow-blue-900/25 transition-all whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
-            Add member
+            GENERATE NEW MEMBER
           </button>
         </div>
       </div>

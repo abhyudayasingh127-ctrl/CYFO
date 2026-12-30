@@ -110,6 +110,9 @@ export interface Member {
   blocked?: boolean;
   hasPassword?: boolean;
   passwordUpdatedAt?: string;
+  age?: number;
+  monthlyFees?: number;
+  paymentStatus?: 'paid' | 'pending' | 'unpaid';
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }

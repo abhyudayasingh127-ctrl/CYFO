@@ -100,6 +100,9 @@
         "blocked": { "type": "boolean" },
         "hasPassword": { "type": "boolean" },
         "passwordUpdatedAt": { "type": "string", "maxLength": 40 },
+        "age": { "type": "number" },
+        "monthlyFees": { "type": "number" },
+        "paymentStatus": { "type": "string", "enum": ["paid", "pending", "unpaid"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

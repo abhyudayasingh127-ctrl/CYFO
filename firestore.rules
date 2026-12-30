@@ -103,7 +103,7 @@ service cloud.firestore {
 
     function isValidMember(data) {
       return data.keys().hasAll(['id', 'memberCode', 'fullName', 'mobile', 'email', 'joiningDate', 'planId', 'planName', 'startDate', 'expiryDate', 'status', 'qrToken', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'memberCode', 'userUid', 'fullName', 'photoUrl', 'mobile', 'email', 'dob', 'address', 'emergencyContact', 'joiningDate', 'planId', 'planName', 'startDate', 'expiryDate', 'status', 'trainerId', 'trainerUid', 'trainerName', 'fitnessGoals', 'qrToken', 'blocked', 'hasPassword', 'passwordUpdatedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'memberCode', 'userUid', 'fullName', 'photoUrl', 'mobile', 'email', 'dob', 'address', 'emergencyContact', 'joiningDate', 'planId', 'planName', 'startDate', 'expiryDate', 'status', 'trainerId', 'trainerUid', 'trainerName', 'fitnessGoals', 'qrToken', 'blocked', 'hasPassword', 'passwordUpdatedAt', 'age', 'monthlyFees', 'paymentStatus', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidCode(data.memberCode)
         && isOptString(data, 'userUid', 128)
@@ -118,6 +118,9 @@ service cloud.firestore {
         && (!('blocked' in data) || data.blocked is bool)
         && (!('hasPassword' in data) || data.hasPassword is bool)
         && isOptString(data, 'passwordUpdatedAt', 40)
+        && (!('age' in data) || (data.age is number && data.age >= 1 && data.age <= 120))
+        && (!('monthlyFees' in data) || (data.monthlyFees is number && data.monthlyFees >= 0 && data.monthlyFees <= 1000000))
+        && (!('paymentStatus' in data) || data.paymentStatus in ['paid', 'pending', 'unpaid'])
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
         && data.mobile is string && data.mobile.size() >= 6 && data.mobile.size() <= 24
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 160

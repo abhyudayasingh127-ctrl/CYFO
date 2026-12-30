@@ -388,114 +388,29 @@ export function checkMemberIdAvailability(memberCodeInput: string): {
   };
 }
 
-// Member Self-Registration (always assigns member role, never admin; hashes password with PBKDF2-SHA256)
-export async function registerMemberSelf(input: {
-  fullName: string;
-  mobile: string;
-  memberCode: string;
-  password: string;
-  confirmPassword: string;
-}): Promise<{ user: UserProfile; member: Member }> {
-  const fullName = sanitizeStr(input.fullName, FIELD_LIMITS.NAME_MAX);
-  const mobile = sanitizeStr(input.mobile, FIELD_LIMITS.PHONE_MAX);
-  const cleanId = input.memberCode.trim().replace(/\s+/g, '');
-  const memberCodeUpper = cleanId.toUpperCase();
-  const password = input.password;
-  const confirmPassword = input.confirmPassword;
-
-  if (fullName.length < 2) {
-    throw new Error('Please enter your full name.');
+// Generate unique name-based Member ID (e.g. "Rahul Kumar" -> "rahul123")
+export function generateNameBasedMemberId(fullName: string, existingCodes?: string[]): string {
+  const firstWord = fullName
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)[0] || '';
+  const baseRaw = firstWord.replace(/[^a-z0-9]/g, '').slice(0, 18);
+  const base = baseRaw.length >= 2 ? baseRaw : 'member';
+  const taken = new Set(
+    (existingCodes ?? readLocalStore().members.map((m) => m.memberCode)).map((c) => c.toUpperCase())
+  );
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const suffix = attempt === 0 ? 123 : Math.floor(100 + Math.random() * 900);
+    const candidate = `${base}${suffix}`.slice(0, 32);
+    if (candidate.length >= 3 && !taken.has(candidate.toUpperCase())) {
+      return candidate;
+    }
   }
-  const digitCount = mobile.replace(/\D/g, '').length;
-  if (digitCount < 6) {
-    throw new Error('Please enter a valid mobile number.');
+  for (let i = 1000; i <= 9999; i++) {
+    const candidate = `${base.slice(0, 26)}${i}`;
+    if (!taken.has(candidate.toUpperCase())) return candidate;
   }
-  if (memberCodeUpper.length < 3 || memberCodeUpper.length > 32 || !CODE_PATTERN.test(memberCodeUpper)) {
-    throw new Error('Member ID must be 3–32 characters using letters, numbers, "-" or "_".');
-  }
-  if (password.length < FIELD_LIMITS.PASSWORD_MIN || password.length > FIELD_LIMITS.PASSWORD_MAX) {
-    throw new Error(`Password must be ${FIELD_LIMITS.PASSWORD_MIN}–${FIELD_LIMITS.PASSWORD_MAX} characters.`);
-  }
-  if (password !== confirmPassword) {
-    throw new Error('Passwords do not match.');
-  }
-
-  const store = readLocalStore();
-  const duplicate = store.members.find((m) => m.memberCode.toUpperCase() === memberCodeUpper);
-  if (duplicate) {
-    const suggestion = suggestMemberIdFromName(cleanId, store.members.map((m) => m.memberCode));
-    throw new Error(`Member ID "${cleanId}" is already taken. Try "${suggestion}" instead.`);
-  }
-
-  const { salt, hash } = await hashPassword(password);
-  const id = makeId('mem');
-  const today = todayISO();
-  const nowIso = new Date().toISOString();
-  const defaultPlan = store.plans.find((p) => p.isActive) ?? store.plans[0];
-  const durationDays = defaultPlan?.durationDays ?? 30;
-  const expiryDate = addDaysISO(today, durationDays);
-
-  const member: Member = {
-    id,
-    memberCode: memberCodeUpper,
-    userUid: '',
-    fullName,
-    photoUrl: '',
-    mobile,
-    email: `${cleanId.toLowerCase()}@member.cyfo.local`,
-    dob: '',
-    address: '',
-    emergencyContact: '',
-    joiningDate: today,
-    planId: defaultPlan?.id ?? 'general',
-    planName: defaultPlan?.name ?? 'General Membership',
-    startDate: today,
-    expiryDate,
-    status: 'active',
-    trainerId: '',
-    trainerUid: '',
-    trainerName: '',
-    fitnessGoals: '',
-    qrToken: makeQrToken(),
-    blocked: false,
-    hasPassword: true,
-    passwordUpdatedAt: nowIso,
-  };
-
-  store.members = [member, ...store.members];
-  store.credentials[id] = {
-    memberId: id,
-    passwordSalt: salt,
-    passwordHash: hash,
-    updatedAt: nowIso,
-  };
-  store.notifications = [
-    {
-      id: makeId('ntf'),
-      title: sanitizeStr(`New member registered: ${fullName}`, FIELD_LIMITS.NOTIF_TITLE_MAX),
-      message: sanitizeStr(`Self-registered with Member ID ${cleanId.toLowerCase()} (${mobile}).`, FIELD_LIMITS.NOTIF_MSG_MAX),
-      type: 'new_member',
-      targetRole: 'admin',
-      targetMemberUid: '',
-      targetMemberId: id,
-      isRead: false,
-    },
-    ...store.notifications,
-  ];
-
-  const userProfile: UserProfile = {
-    uid: `mem_auth_${id}`,
-    email: member.email,
-    displayName: member.fullName,
-    photoUrl: '',
-    role: 'member',
-    memberId: id,
-    status: 'active',
-  };
-
-  appendLocalAudit(store, userProfile, 'Self-registered member', 'members', id, `${fullName} (${cleanId.toLowerCase()})`);
-  writeLocalStore(store);
-  return { user: userProfile, member };
+  return `${base.slice(0, 22)}${Date.now().toString().slice(-5)}`;
 }
 
 // Member Login using Member ID & Password (case-insensitive Member ID match)
@@ -549,8 +464,12 @@ export async function saveMember(
     memberCode?: string;
     password?: string;
     fullName: string;
-    email: string;
+    email?: string;
     mobile: string;
+    age?: number;
+    monthlyFees?: number;
+    paymentStatus?: 'paid' | 'pending' | 'unpaid';
+    customExpiryDate?: string;
     dob?: string;
     address?: string;
     emergencyContact?: string;
@@ -576,18 +495,51 @@ export async function saveMember(
   const id = input.existing?.id ?? makeId('mem');
   const requestedCode = (input.memberCode ?? input.existing?.memberCode ?? makeMemberCode(existingCount))
     .trim()
+    .replace(/\s+/g, '')
     .toUpperCase();
   if (requestedCode.length < 3 || requestedCode.length > 32 || !CODE_PATTERN.test(requestedCode)) {
     throw new Error('Member ID must be 3–32 characters using letters, numbers, "-" or "_".');
   }
   const memberCode = requestedCode;
+  const fullName = sanitizeStr(input.fullName, FIELD_LIMITS.NAME_MAX);
+  if (fullName.length < 2) {
+    throw new Error('Please enter the member full name.');
+  }
+  const mobile = sanitizeStr(input.mobile, FIELD_LIMITS.PHONE_MAX);
+  if (mobile.replace(/\D/g, '').length < 6) {
+    throw new Error('Please enter a valid mobile number.');
+  }
+  const normalizedEmail = sanitizeStr(
+    (input.email ?? '').trim().toLowerCase() ||
+      input.existing?.email ||
+      `${memberCode.toLowerCase()}@member.cyfo.local`,
+    FIELD_LIMITS.EMAIL_MAX
+  );
   const qrToken = input.existing?.qrToken ?? makeQrToken();
-  const expiryDate = addDaysISO(input.startDate, input.plan.durationDays);
+  const customExp = (input.customExpiryDate ?? '').trim();
+  const expiryDate =
+    customExp && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(customExp)
+      ? customExp
+      : addDaysISO(input.startDate, input.plan.durationDays);
   const status =
     input.status === 'inactive' || (isEdit && input.existing?.status === 'inactive' && input.status === undefined)
       ? 'inactive'
       : computeMembershipStatus(expiryDate, warningDays, false);
   const blocked = input.blocked ?? input.existing?.blocked ?? false;
+
+  const age =
+    typeof input.age === 'number' && Number.isFinite(input.age) && input.age >= 1 && input.age <= 120
+      ? Math.round(input.age)
+      : input.existing?.age;
+  const monthlyFees =
+    typeof input.monthlyFees === 'number' &&
+    Number.isFinite(input.monthlyFees) &&
+    input.monthlyFees >= 0 &&
+    input.monthlyFees <= 1000000
+      ? Math.round(input.monthlyFees)
+      : input.existing?.monthlyFees ?? input.plan.price;
+  const paymentStatus: 'paid' | 'pending' | 'unpaid' =
+    input.paymentStatus ?? input.existing?.paymentStatus ?? 'unpaid';
 
   const trimmedPassword = (input.password ?? '').trim();
   if (trimmedPassword) {
@@ -602,10 +554,10 @@ export async function saveMember(
     id,
     memberCode,
     userUid: sanitizeStr(input.userUid ?? input.existing?.userUid ?? '', FIELD_LIMITS.ID_MAX),
-    fullName: sanitizeStr(input.fullName, FIELD_LIMITS.NAME_MAX),
+    fullName,
     photoUrl: sanitizeStr(input.photoUrl ?? input.existing?.photoUrl ?? '', 500),
-    mobile: sanitizeStr(input.mobile, FIELD_LIMITS.PHONE_MAX),
-    email: sanitizeStr(input.email.toLowerCase(), FIELD_LIMITS.EMAIL_MAX),
+    mobile,
+    email: normalizedEmail,
     dob: sanitizeStr(input.dob ?? '', 10),
     address: sanitizeStr(input.address ?? '', FIELD_LIMITS.ADDRESS_MAX),
     emergencyContact: sanitizeStr(input.emergencyContact ?? '', 120),
@@ -627,8 +579,14 @@ export async function saveMember(
       : input.existing?.passwordUpdatedAt
       ? { passwordUpdatedAt: input.existing.passwordUpdatedAt }
       : {}),
+    ...(age !== undefined ? { age } : {}),
+    ...(monthlyFees !== undefined ? { monthlyFees } : {}),
+    paymentStatus,
     updatedAt: serverTimestamp(),
   };
+
+  const shouldCreateInitialPayment =
+    !isEdit && monthlyFees > 0 && (paymentStatus === 'paid' || paymentStatus === 'pending');
 
   if (!isCloudSession()) {
     const store = readLocalStore();
@@ -636,7 +594,7 @@ export async function saveMember(
       (m) => m.id !== id && m.memberCode.toUpperCase() === memberCode
     );
     if (duplicateCode) {
-      throw new Error(`Member ID "${memberCode}" is already used by ${duplicateCode.fullName}.`);
+      throw new Error(`Member ID "${memberCode.toLowerCase()}" is already used by ${duplicateCode.fullName}.`);
     }
     const existingCred = store.credentials[id];
     const hasPassword = Boolean(hashedCred || existingCred?.passwordHash);
@@ -665,6 +623,9 @@ export async function saveMember(
       blocked,
       hasPassword,
       passwordUpdatedAt: hashedCred ? nowIso : input.existing?.passwordUpdatedAt,
+      ...(age !== undefined ? { age } : {}),
+      monthlyFees,
+      paymentStatus,
     };
     if (hashedCred) {
       store.credentials[id] = {
@@ -688,18 +649,40 @@ export async function saveMember(
           memberUserUid: localMember.userUid ?? '',
           planId: input.plan.id,
           planName: input.plan.name,
-          price: input.plan.price,
+          price: monthlyFees,
           startDate: input.startDate,
           endDate: expiryDate,
           status: status === 'inactive' ? 'expired' : status,
         },
         ...store.memberships,
       ];
+      if (shouldCreateInitialPayment) {
+        store.payments = [
+          {
+            id: makeId('pay'),
+            receiptNumber: makeReceiptNumber(),
+            memberId: id,
+            memberCode,
+            memberName: localMember.fullName,
+            memberUserUid: localMember.userUid ?? '',
+            planId: input.plan.id,
+            planName: input.plan.name,
+            amount: monthlyFees,
+            paymentDate: input.joiningDate || todayISO(),
+            method: 'cash',
+            transactionRef: paymentStatus === 'paid' ? 'INITIAL-ENROLL' : 'PENDING-INITIAL',
+            status: paymentStatus === 'paid' ? 'verified' : 'pending',
+            verifiedBy: paymentStatus === 'paid' ? actor.displayName || actor.email : '',
+            notes: 'Recorded during member generation',
+          },
+          ...store.payments,
+        ];
+      }
       store.notifications = [
         {
           id: makeId('ntf'),
           title: sanitizeStr(`New member: ${localMember.fullName}`, FIELD_LIMITS.NOTIF_TITLE_MAX),
-          message: sanitizeStr(`${memberCode} enrolled in ${input.plan.name} through ${expiryDate}.`, FIELD_LIMITS.NOTIF_MSG_MAX),
+          message: sanitizeStr(`${memberCode.toLowerCase()} enrolled in ${input.plan.name} through ${expiryDate}.`, FIELD_LIMITS.NOTIF_MSG_MAX),
           type: 'new_member',
           targetRole: 'admin',
           targetMemberUid: '',
@@ -719,10 +702,10 @@ export async function saveMember(
     appendLocalAudit(
       store,
       actor,
-      isEdit ? 'Updated member' : 'Registered member',
+      isEdit ? 'Updated member' : 'Generated member',
       'members',
       id,
-      `${localMember.fullName} (${memberCode}) · ${input.plan.name}`
+      `${localMember.fullName} (${memberCode.toLowerCase()}) · ${input.plan.name}`
     );
     writeLocalStore(store);
     return localMember;
@@ -745,7 +728,7 @@ export async function saveMember(
         memberUserUid: memberDoc.userUid || '',
         planId: input.plan.id,
         planName: input.plan.name,
-        price: input.plan.price,
+        price: monthlyFees,
         startDate: input.startDate,
         endDate: expiryDate,
         status: status === 'inactive' ? 'expired' : status,
@@ -753,10 +736,33 @@ export async function saveMember(
         updatedAt: serverTimestamp(),
       });
 
+      if (shouldCreateInitialPayment) {
+        const payId = makeId('pay');
+        await setDoc(doc(db, 'payments', payId), {
+          id: payId,
+          receiptNumber: makeReceiptNumber(),
+          memberId: id,
+          memberCode,
+          memberName: memberDoc.fullName,
+          memberUserUid: memberDoc.userUid || '',
+          planId: input.plan.id,
+          planName: input.plan.name,
+          amount: monthlyFees,
+          paymentDate: input.joiningDate || todayISO(),
+          method: 'cash',
+          transactionRef: paymentStatus === 'paid' ? 'INITIAL-ENROLL' : 'PENDING-INITIAL',
+          status: paymentStatus === 'paid' ? 'verified' : 'pending',
+          verifiedBy: paymentStatus === 'paid' ? actor.displayName || actor.email : '',
+          notes: 'Recorded during member generation',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
       // Notify admins about new registration
       await createNotification({
         title: `New member: ${memberDoc.fullName}`,
-        message: `${memberCode} enrolled in ${input.plan.name} through ${expiryDate}.`,
+        message: `${memberCode.toLowerCase()} enrolled in ${input.plan.name} through ${expiryDate}.`,
         type: 'new_member',
         targetRole: 'admin',
       });

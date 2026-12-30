@@ -11,6 +11,7 @@ export const CYFO_IMAGES = {
   trainerMale: assetUrl('src/assets/images/cyfo_trainer_male_1798568706608.jpg'),
   trainerFemale: assetUrl('src/assets/images/cyfo_trainer_female_1798568706536.jpg'),
   adminAvatar: assetUrl('src/assets/images/cyfo_admin_avatar_1798568705608.jpg'),
+  ownerPortalIcon: assetUrl('src/assets/images/cyfo_owner_portal_icon_1798650232228.jpg'),
 } as const;
 
 export function todayISO(): string {
