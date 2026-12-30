@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { assetUrl } from '../lib/utils';
 
 interface CyfoLogoProps {
   compact?: boolean;
@@ -13,7 +14,7 @@ export function CyfoLogo({ compact = false, className = '' }: CyfoLogoProps) {
     <div className={`inline-flex items-center gap-2.5 shrink-0 select-none ${className}`}>
       {!imgFailed ? (
         <img
-          src="/pwa-192x192.png"
+          src={assetUrl('pwa-192x192.png')}
           alt="CYFO app icon"
           width={size}
           height={size}

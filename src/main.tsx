@@ -4,7 +4,8 @@ import './index.css';
 
 if ('serviceWorker' in navigator && (window.isSecureContext || location.hostname === 'localhost')) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => {
+    const swPath = `${import.meta.env.BASE_URL || '/'}sw.js`;
+    navigator.serviceWorker.register(swPath).catch(() => {
       // Ignore registration issues in restricted preview frames
     });
   });

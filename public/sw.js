@@ -1,16 +1,20 @@
-const CACHE_NAME = 'cyfo-shell-v1';
-const STATIC_ASSETS = [
-  '/manifest.webmanifest',
-  '/icon.svg',
-  '/pwa-192x192.png',
-  '/pwa-512x512.png',
-  '/apple-touch-icon.png',
-  '/favicon.ico',
+const CACHE_NAME = 'cyfo-shell-v2';
+const RELATIVE_ASSETS = [
+  'manifest.webmanifest',
+  'icon.svg',
+  'pwa-192x192.png',
+  'pwa-512x512.png',
+  'apple-touch-icon.png',
+  'favicon.ico',
 ];
 
 self.addEventListener('install', (event) => {
+  const scope = self.registration.scope;
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {})
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(RELATIVE_ASSETS.map((p) => new URL(p, scope).toString())))
+      .catch(() => {})
   );
   self.skipWaiting();
 });
@@ -27,7 +31,6 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Network-first passthrough so Firebase Auth, Firestore, and live pages stay fresh
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -36,7 +39,8 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/@') || url.pathname.includes('vite')) return;
 
-  if (STATIC_ASSETS.includes(url.pathname)) {
+  const isStatic = RELATIVE_ASSETS.some((p) => url.pathname.endsWith('/' + p));
+  if (isStatic) {
     event.respondWith(
       caches.match(request).then((cached) => cached || fetch(request))
     );

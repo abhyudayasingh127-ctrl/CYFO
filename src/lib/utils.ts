@@ -1,10 +1,16 @@
 import type { MembershipStatus } from '../types/cyfo';
 
+export function assetUrl(path: string): string {
+  const base = import.meta.env.BASE_URL || '/';
+  const clean = path.startsWith('/') ? path.slice(1) : path;
+  return `${base.endsWith('/') ? base : base + '/'}${clean}`;
+}
+
 export const CYFO_IMAGES = {
-  loginHero: '/src/assets/images/cyfo_login_hero_1798568705526.jpg',
-  trainerMale: '/src/assets/images/cyfo_trainer_male_1798568706608.jpg',
-  trainerFemale: '/src/assets/images/cyfo_trainer_female_1798568706536.jpg',
-  adminAvatar: '/src/assets/images/cyfo_admin_avatar_1798568705608.jpg',
+  loginHero: assetUrl('src/assets/images/cyfo_login_hero_1798568705526.jpg'),
+  trainerMale: assetUrl('src/assets/images/cyfo_trainer_male_1798568706608.jpg'),
+  trainerFemale: assetUrl('src/assets/images/cyfo_trainer_female_1798568706536.jpg'),
+  adminAvatar: assetUrl('src/assets/images/cyfo_admin_avatar_1798568705608.jpg'),
 } as const;
 
 export function todayISO(): string {
