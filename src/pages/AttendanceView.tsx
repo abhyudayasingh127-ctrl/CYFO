@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { QRCodeSVG } from 'qrcode.react';
-import { Camera, CameraOff, Search, LogIn, LogOut, UserX } from 'lucide-react';
-import type { AttendanceRecord, Member, UserProfile, UserRole } from '../types/cyfo';
-import { markMemberAbsent, recordCheckIn, recordCheckOut } from '../lib/db';
+import { Camera, CameraOff, Search, LogIn, LogOut, UserX, Pencil, CheckCircle2 } from 'lucide-react';
+import { Modal } from '../components/Modal';
+import type { AttendanceRecord, AttendanceStatus, Member, UserProfile, UserRole } from '../types/cyfo';
+import { correctAttendanceRecord, markMemberAbsent, recordCheckIn, recordCheckOut } from '../lib/db';
 import {
   buildMemberQrPayload,
   formatDateShort,
@@ -35,9 +36,16 @@ export function AttendanceView({
   const [scannerActive, setScannerActive] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [scanFeedback, setScanFeedback] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+  const [correcting, setCorrecting] = useState<{ member: Member; existing?: AttendanceRecord } | null>(null);
+  const [corrStatus, setCorrStatus] = useState<AttendanceStatus>('present');
+  const [corrIn, setCorrIn] = useState('06:30');
+  const [corrOut, setCorrOut] = useState('');
+  const [corrNote, setCorrNote] = useState('');
+  const [corrSaving, setCorrSaving] = useState(false);
   const scannerRef = useRef<Html5Qrcode | null>(null);
 
   const isStaff = effectiveRole === 'admin' || effectiveRole === 'trainer';
+  const isOwner = user.role === 'admin' && effectiveRole === 'admin';
   const monthPrefix = selectedDate.slice(0, 7);
 
   const todayRecordsByMember = useMemo(() => {
@@ -87,8 +95,12 @@ export function AttendanceView({
     const res = await recordCheckIn(user, matched, 'qr', selectedDate);
     if (res.status === 'expired') {
       setScanFeedback({ tone: 'err', text: `${matched.fullName} (${matched.memberCode}) membership expired on ${formatDateShort(matched.expiryDate)}. Renewal required.` });
+    } else if (res.status === 'blocked') {
+      setScanFeedback({ tone: 'err', text: `${matched.fullName} is blocked by the gym owner.` });
     } else if (res.status === 'inactive') {
       setScanFeedback({ tone: 'err', text: `${matched.fullName} is currently deactivated.` });
+    } else if (res.status === 'forbidden') {
+      setScanFeedback({ tone: 'err', text: 'You can only mark your own attendance.' });
     } else if (res.status === 'duplicate') {
       setScanFeedback({ tone: 'warn', text: `${matched.fullName} is already checked in today at ${res.record?.checkInTime}.` });
     } else {
@@ -152,11 +164,13 @@ export function AttendanceView({
       );
       if (res.status === 'expired') {
         onToast(`${m.fullName}'s membership is expired.`, 'error');
+      } else if (res.status === 'blocked') {
+        onToast(`${m.fullName} is blocked.`, 'error');
       } else if (res.status === 'inactive') {
         onToast(`${m.fullName} is inactive.`, 'error');
       } else if (res.status === 'duplicate') {
         onToast(`${m.fullName} is already checked in on ${selectedDate}.`, 'error');
-      } else {
+      } else if (res.status === 'checked_in') {
         await onRefresh();
         onToast(`${m.fullName} checked in.`);
       }
@@ -164,6 +178,60 @@ export function AttendanceView({
       onToast('Could not record check-in.', 'error');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleSelfCheckIn = async (m: Member) => {
+    setBusyId(m.id);
+    try {
+      const res = await recordCheckIn(user, m, 'self', todayISO());
+      if (res.status === 'expired') {
+        onToast(`Your membership expired on ${formatDateShort(m.expiryDate)}. Contact the desk to renew.`, 'error');
+      } else if (res.status === 'blocked') {
+        onToast('Your account is blocked by the gym owner.', 'error');
+      } else if (res.status === 'inactive') {
+        onToast('Your account is currently inactive.', 'error');
+      } else if (res.status === 'forbidden') {
+        onToast('You can only mark your own attendance.', 'error');
+      } else if (res.status === 'duplicate') {
+        onToast(`Attendance already marked today at ${res.record?.checkInTime}.`, 'error');
+      } else {
+        await onRefresh();
+        onToast(`Attendance marked at ${res.record?.checkInTime}!`);
+      }
+    } catch {
+      onToast('Could not mark attendance.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openCorrection = (m: Member, existing?: AttendanceRecord) => {
+    setCorrecting({ member: m, existing });
+    setCorrStatus(existing?.status ?? 'present');
+    setCorrIn(existing?.checkInTime || '06:30');
+    setCorrOut(existing?.checkOutTime || '');
+    setCorrNote(existing?.correctedNote || '');
+  };
+
+  const handleSaveCorrection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!correcting) return;
+    setCorrSaving(true);
+    try {
+      await correctAttendanceRecord(user, correcting.member, selectedDate, {
+        status: corrStatus,
+        checkInTime: corrIn,
+        checkOutTime: corrOut,
+        note: corrNote,
+      });
+      setCorrecting(null);
+      await onRefresh();
+      onToast(`Attendance corrected for ${correcting.member.fullName}.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not correct attendance.', 'error');
+    } finally {
+      setCorrSaving(false);
     }
   };
 
@@ -193,10 +261,17 @@ export function AttendanceView({
     }
   };
 
-  // Member self-view
+  // Member self-view (strictly read-only history + one-entry-per-day self check-in/out)
   if (!isStaff) {
     const myMember = members[0];
+    const today = todayISO();
     const myAttendance = attendance.slice().sort((a, b) => b.date.localeCompare(a.date));
+    const myTodayRec = myAttendance.find((a) => a.date === today);
+    const cannotCheckIn =
+      !myMember ||
+      Boolean(myMember.blocked) ||
+      myMember.status === 'inactive' ||
+      myMember.status === 'expired';
     return (
       <div className="space-y-6">
         <div>
@@ -204,24 +279,67 @@ export function AttendanceView({
             My Attendance & QR Pass
           </h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            Present your pass at the CYFO desk for instant check-in.
+            Mark your daily attendance once per day or show your QR pass at the desk. Records cannot be edited after saving.
           </p>
         </div>
 
         {myMember && (
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 flex flex-col sm:flex-row items-center gap-6">
-            <div className="p-3 bg-white rounded-xl border border-slate-200">
-              <QRCodeSVG value={buildMemberQrPayload(myMember.id, myMember.qrToken)} size={140} />
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 flex flex-col md:flex-row items-center justify-between gap-6">
+            <div className="flex flex-col sm:flex-row items-center gap-6">
+              <div className="p-3 bg-white rounded-xl border border-slate-200 shrink-0">
+                <QRCodeSVG value={buildMemberQrPayload(myMember.id, myMember.qrToken)} size={132} />
+              </div>
+              <div className="text-center sm:text-left space-y-1.5">
+                <p className="font-display text-lg font-bold text-slate-900 dark:text-white">{myMember.fullName}</p>
+                <p className="font-mono text-xs text-slate-500">{myMember.memberCode} · {myMember.qrToken}</p>
+                <p className="text-sm text-slate-600 dark:text-slate-300">
+                  {myMember.planName} · Valid through {formatDateShort(myMember.expiryDate)}
+                </p>
+                <p className={`text-xs font-semibold ${getStatusMeta(myMember.blocked ? 'blocked' : myMember.status).colorClass}`}>
+                  {getStatusMeta(myMember.blocked ? 'blocked' : myMember.status).label}
+                </p>
+              </div>
             </div>
-            <div className="text-center sm:text-left space-y-1.5">
-              <p className="font-display text-lg font-bold text-slate-900 dark:text-white">{myMember.fullName}</p>
-              <p className="font-mono text-xs text-slate-500">{myMember.memberCode} · {myMember.qrToken}</p>
-              <p className="text-sm text-slate-600 dark:text-slate-300">
-                {myMember.planName} · Valid through {formatDateShort(myMember.expiryDate)}
-              </p>
-              <p className={`text-xs font-semibold ${getStatusMeta(myMember.status).colorClass}`}>
-                {getStatusMeta(myMember.status).label}
-              </p>
+
+            <div className="flex flex-col items-center md:items-end gap-2 shrink-0">
+              <p className="text-xs font-mono text-slate-500">Today: {formatDateShort(today)}</p>
+              {!myTodayRec && (
+                <button
+                  type="button"
+                  disabled={busyId === myMember.id || cannotCheckIn}
+                  onClick={() => void handleSelfCheckIn(myMember)}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white text-sm font-semibold whitespace-nowrap"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  {busyId === myMember.id ? 'Marking...' : 'Mark My Attendance'}
+                </button>
+              )}
+              {myTodayRec && myTodayRec.status === 'present' && !myTodayRec.checkOutTime && (
+                <div className="flex flex-col items-center md:items-end gap-2">
+                  <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                    Checked in at {myTodayRec.checkInTime}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busyId === myMember.id}
+                    onClick={() => void handleCheckOut(myTodayRec)}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-cyan-500/40 text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/10 text-xs font-semibold"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Check Out
+                  </button>
+                </div>
+              )}
+              {myTodayRec && myTodayRec.status === 'present' && myTodayRec.checkOutTime && (
+                <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                  Completed · {myTodayRec.checkInTime} → {myTodayRec.checkOutTime}
+                </p>
+              )}
+              {myTodayRec && myTodayRec.status === 'absent' && (
+                <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                  Marked absent today
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -391,9 +509,16 @@ export function AttendanceView({
                       </td>
                       <td className="px-4 py-3">
                         {rec ? (
-                          <span className={`text-xs font-semibold ${getStatusMeta(rec.status).colorClass}`}>
-                            {getStatusMeta(rec.status).label} · {rec.method.toUpperCase()}
-                          </span>
+                          <div className="space-y-0.5">
+                            <span className={`text-xs font-semibold ${getStatusMeta(rec.status).colorClass}`}>
+                              {getStatusMeta(rec.status).label} · {rec.method.toUpperCase()}
+                            </span>
+                            {rec.corrected && (
+                              <p className="text-[11px] text-amber-600 dark:text-amber-400" title={rec.correctedNote || 'Corrected by owner'}>
+                                Corrected{rec.correctedNote ? `: ${rec.correctedNote}` : ''}
+                              </p>
+                            )}
+                          </div>
                         ) : (
                           <span className="text-xs text-slate-400">Not marked</span>
                         )}
@@ -404,7 +529,7 @@ export function AttendanceView({
                             <>
                               <button
                                 type="button"
-                                disabled={busy || m.status === 'expired' || m.status === 'inactive'}
+                                disabled={busy || Boolean(m.blocked) || m.status === 'expired' || m.status === 'inactive'}
                                 onClick={() => void handleManualCheckIn(m)}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap"
                               >
@@ -436,6 +561,16 @@ export function AttendanceView({
                           {rec && rec.status === 'present' && rec.checkOutTime && (
                             <span className="text-xs text-slate-400">Complete</span>
                           )}
+                          {isOwner && (
+                            <button
+                              type="button"
+                              onClick={() => openCorrection(m, rec)}
+                              title="Owner: correct attendance record"
+                              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -446,6 +581,79 @@ export function AttendanceView({
           </div>
         )}
       </div>
+
+      {/* Owner Attendance Correction Modal */}
+      <Modal
+        open={Boolean(correcting)}
+        onClose={() => setCorrecting(null)}
+        title={correcting ? `Correct attendance · ${correcting.member.memberCode}` : 'Correct attendance'}
+        subtitle={correcting ? `${correcting.member.fullName} · ${formatDateShort(selectedDate)}` : undefined}
+        maxWidthClass="max-w-md"
+      >
+        {correcting && (
+          <form onSubmit={handleSaveCorrection} className="space-y-4">
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              Status
+              <select
+                value={corrStatus}
+                onChange={(e) => setCorrStatus(e.target.value as AttendanceStatus)}
+                className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+              >
+                <option value="present">Present</option>
+                <option value="absent">Absent</option>
+              </select>
+            </label>
+            {corrStatus === 'present' && (
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Check-in time
+                  <input
+                    required
+                    type="time"
+                    value={corrIn}
+                    onChange={(e) => setCorrIn(e.target.value)}
+                    className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-white"
+                  />
+                </label>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Check-out time
+                  <input
+                    type="time"
+                    value={corrOut}
+                    onChange={(e) => setCorrOut(e.target.value)}
+                    className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-white"
+                  />
+                </label>
+              </div>
+            )}
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              Correction reason / note
+              <input
+                value={corrNote}
+                onChange={(e) => setCorrNote(e.target.value)}
+                placeholder="e.g. Forgot phone at home"
+                className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+              />
+            </label>
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setCorrecting(null)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={corrSaving}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-medium"
+              >
+                {corrSaving ? 'Saving...' : 'Save correction'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   );
 }

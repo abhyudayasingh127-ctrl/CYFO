@@ -21,12 +21,15 @@ import {
   updateLocalProfileName,
   writeLocalStore,
 } from './localStore';
+import { hashPassword, verifyPassword } from './crypto';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
+  CODE_PATTERN,
   FIELD_LIMITS,
   type AppNotification,
   type AttendanceMethod,
   type AttendanceRecord,
+  type AttendanceStatus,
   type AuditLog,
   type GymSettings,
   type Member,
@@ -172,7 +175,7 @@ export async function updateOwnUserProfile(uid: string, displayName: string): Pr
 // Scoped reads respecting RBAC & Firestore Enterprise quota limits
 export async function fetchWorkspaceData(user: UserProfile, effectiveRole: UserRole) {
   if (!isCloudSession()) {
-    return getLocalWorkspaceData();
+    return getLocalWorkspaceData({ role: user.role, memberId: user.memberId });
   }
   const isAdminUser = user.role === 'admin';
   const showAdminData = isAdminUser && effectiveRole !== 'member' && effectiveRole !== 'trainer';
@@ -272,11 +275,119 @@ export async function fetchWorkspaceData(user: UserProfile, effectiveRole: UserR
   }
 }
 
-// Members CRUD + restricted medical notes
+// Owner Local Password Auth (PBKDF2-SHA256 hashed; never stored plaintext)
+export function hasLocalOwnerPassword(): boolean {
+  return Boolean(readLocalStore().ownerAuth?.passwordHash);
+}
+
+export async function setupLocalOwnerPassword(password: string): Promise<UserProfile> {
+  const trimmed = password.trim();
+  if (trimmed.length < FIELD_LIMITS.PASSWORD_MIN || trimmed.length > FIELD_LIMITS.PASSWORD_MAX) {
+    throw new Error(`Password must be ${FIELD_LIMITS.PASSWORD_MIN}–${FIELD_LIMITS.PASSWORD_MAX} characters.`);
+  }
+  const store = readLocalStore();
+  if (store.ownerAuth?.passwordHash) {
+    throw new Error('Owner password is already configured. Please sign in.');
+  }
+  const { salt, hash } = await hashPassword(trimmed);
+  store.ownerAuth = {
+    passwordSalt: salt,
+    passwordHash: hash,
+    updatedAt: new Date().toISOString(),
+  };
+  appendLocalAudit(store, store.profile, 'Set owner password', 'settings', 'owner', 'Initial owner password configured.');
+  writeLocalStore(store);
+  return store.profile;
+}
+
+export async function verifyLocalOwnerPassword(password: string): Promise<UserProfile> {
+  const store = readLocalStore();
+  const ownerAuth = store.ownerAuth;
+  if (!ownerAuth?.passwordHash || !ownerAuth.passwordSalt) {
+    throw new Error('Owner password not set yet. Create one first.');
+  }
+  const ok = await verifyPassword(password.trim(), ownerAuth.passwordSalt, ownerAuth.passwordHash);
+  if (!ok) {
+    throw new Error('Incorrect owner password.');
+  }
+  return store.profile;
+}
+
+export async function changeLocalOwnerPassword(
+  actor: UserProfile,
+  currentPassword: string,
+  nextPassword: string
+): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the owner can change the owner password.');
+  const trimmedNext = nextPassword.trim();
+  if (trimmedNext.length < FIELD_LIMITS.PASSWORD_MIN || trimmedNext.length > FIELD_LIMITS.PASSWORD_MAX) {
+    throw new Error(`New password must be ${FIELD_LIMITS.PASSWORD_MIN}–${FIELD_LIMITS.PASSWORD_MAX} characters.`);
+  }
+  const store = readLocalStore();
+  if (store.ownerAuth?.passwordHash) {
+    const ok = await verifyPassword(currentPassword.trim(), store.ownerAuth.passwordSalt, store.ownerAuth.passwordHash);
+    if (!ok) throw new Error('Current owner password is incorrect.');
+  }
+  const { salt, hash } = await hashPassword(trimmedNext);
+  store.ownerAuth = {
+    passwordSalt: salt,
+    passwordHash: hash,
+    updatedAt: new Date().toISOString(),
+  };
+  appendLocalAudit(store, actor, 'Changed owner password', 'settings', 'owner', 'Owner login password updated.');
+  writeLocalStore(store);
+}
+
+// Member Login using Owner-provided Member ID & Password
+export async function authenticateMemberByIdPassword(
+  memberCodeInput: string,
+  passwordInput: string
+): Promise<{ user: UserProfile; member: Member }> {
+  const code = memberCodeInput.trim().toUpperCase();
+  const password = passwordInput.trim();
+  if (!code || !password) {
+    throw new Error('Enter both Member ID and password.');
+  }
+
+  const store = readLocalStore();
+  const member = store.members.find((m) => m.memberCode.toUpperCase() === code);
+  if (!member) {
+    throw new Error('Invalid Member ID or password.');
+  }
+  if (member.blocked) {
+    throw new Error('Your account has been blocked by the gym owner. Please contact the desk.');
+  }
+  if (member.status === 'inactive') {
+    throw new Error('Your account is inactive. Please contact the gym owner.');
+  }
+  const cred = store.credentials[member.id];
+  if (!cred?.passwordHash || !cred.passwordSalt) {
+    throw new Error('Password has not been set for this Member ID yet. Contact the gym owner.');
+  }
+  const valid = await verifyPassword(password, cred.passwordSalt, cred.passwordHash);
+  if (!valid) {
+    throw new Error('Invalid Member ID or password.');
+  }
+
+  const userProfile: UserProfile = {
+    uid: `mem_auth_${member.id}`,
+    email: member.email,
+    displayName: member.fullName,
+    photoUrl: member.photoUrl,
+    role: 'member',
+    memberId: member.id,
+    status: 'active',
+  };
+  return { user: userProfile, member };
+}
+
+// Members CRUD + restricted medical notes & isolated credentials
 export async function saveMember(
   actor: UserProfile,
   input: {
     existing?: Member;
+    memberCode?: string;
+    password?: string;
     fullName: string;
     email: string;
     mobile: string;
@@ -293,19 +404,39 @@ export async function saveMember(
     medicalNotes?: string;
     allergies?: string;
     status?: Member['status'];
+    blocked?: boolean;
   },
   existingCount: number,
   warningDays = 7
 ): Promise<Member> {
+  if (actor.role !== 'admin') {
+    throw new Error('Only the gym owner can add or edit member records.');
+  }
   const isEdit = Boolean(input.existing);
   const id = input.existing?.id ?? makeId('mem');
-  const memberCode = input.existing?.memberCode ?? makeMemberCode(existingCount);
+  const requestedCode = (input.memberCode ?? input.existing?.memberCode ?? makeMemberCode(existingCount))
+    .trim()
+    .toUpperCase();
+  if (requestedCode.length < 3 || requestedCode.length > 32 || !CODE_PATTERN.test(requestedCode)) {
+    throw new Error('Member ID must be 3–32 characters using letters, numbers, "-" or "_".');
+  }
+  const memberCode = requestedCode;
   const qrToken = input.existing?.qrToken ?? makeQrToken();
   const expiryDate = addDaysISO(input.startDate, input.plan.durationDays);
   const status =
-    input.status === 'inactive'
+    input.status === 'inactive' || (isEdit && input.existing?.status === 'inactive' && input.status === undefined)
       ? 'inactive'
       : computeMembershipStatus(expiryDate, warningDays, false);
+  const blocked = input.blocked ?? input.existing?.blocked ?? false;
+
+  const trimmedPassword = (input.password ?? '').trim();
+  if (trimmedPassword) {
+    if (trimmedPassword.length < FIELD_LIMITS.PASSWORD_MIN || trimmedPassword.length > FIELD_LIMITS.PASSWORD_MAX) {
+      throw new Error(`Member password must be ${FIELD_LIMITS.PASSWORD_MIN}–${FIELD_LIMITS.PASSWORD_MAX} characters.`);
+    }
+  }
+  const hashedCred = trimmedPassword ? await hashPassword(trimmedPassword) : null;
+  const nowIso = new Date().toISOString();
 
   const memberDoc: Record<string, unknown> = {
     id,
@@ -329,11 +460,26 @@ export async function saveMember(
     trainerName: sanitizeStr(input.trainer?.fullName ?? '', FIELD_LIMITS.NAME_MAX),
     fitnessGoals: sanitizeStr(input.fitnessGoals ?? '', FIELD_LIMITS.GOALS_MAX),
     qrToken,
+    blocked,
+    hasPassword: Boolean(hashedCred || input.existing?.hasPassword),
+    ...(hashedCred
+      ? { passwordUpdatedAt: nowIso }
+      : input.existing?.passwordUpdatedAt
+      ? { passwordUpdatedAt: input.existing.passwordUpdatedAt }
+      : {}),
     updatedAt: serverTimestamp(),
   };
 
   if (!isCloudSession()) {
     const store = readLocalStore();
+    const duplicateCode = store.members.find(
+      (m) => m.id !== id && m.memberCode.toUpperCase() === memberCode
+    );
+    if (duplicateCode) {
+      throw new Error(`Member ID "${memberCode}" is already used by ${duplicateCode.fullName}.`);
+    }
+    const existingCred = store.credentials[id];
+    const hasPassword = Boolean(hashedCred || existingCred?.passwordHash);
     const localMember: Member = {
       id,
       memberCode,
@@ -356,7 +502,18 @@ export async function saveMember(
       trainerName: String(memberDoc.trainerName),
       fitnessGoals: String(memberDoc.fitnessGoals),
       qrToken,
+      blocked,
+      hasPassword,
+      passwordUpdatedAt: hashedCred ? nowIso : input.existing?.passwordUpdatedAt,
     };
+    if (hashedCred) {
+      store.credentials[id] = {
+        memberId: id,
+        passwordSalt: hashedCred.salt,
+        passwordHash: hashedCred.hash,
+        updatedAt: nowIso,
+      };
+    }
     if (isEdit) {
       store.members = store.members.map((m) => (m.id === id ? localMember : m));
     } else {
@@ -454,6 +611,15 @@ export async function saveMember(
       });
     }
 
+    if (hashedCred) {
+      await setDoc(doc(db, 'members', id, 'private', 'credentials'), {
+        memberId: id,
+        passwordSalt: hashedCred.salt,
+        passwordHash: hashedCred.hash,
+        updatedAt: nowIso,
+      });
+    }
+
     await logAudit(
       actor,
       isEdit ? 'Updated member' : 'Registered member',
@@ -482,10 +648,12 @@ export async function fetchMemberMedical(memberId: string): Promise<MemberMedica
 }
 
 export async function deleteMember(actor: UserProfile, member: Member): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can delete members.');
   if (!isCloudSession()) {
     const store = readLocalStore();
     store.members = store.members.filter((m) => m.id !== member.id);
     delete store.medical[member.id];
+    delete store.credentials[member.id];
     appendLocalAudit(store, actor, 'Deleted member', 'members', member.id, `${member.fullName} (${member.memberCode})`);
     writeLocalStore(store);
     return;
@@ -498,24 +666,94 @@ export async function deleteMember(actor: UserProfile, member: Member): Promise<
   }
 }
 
-export async function toggleMemberActive(actor: UserProfile, member: Member): Promise<void> {
-  const nextStatus = member.status === 'inactive' ? computeMembershipStatus(member.expiryDate, 7, false) : 'inactive';
+export async function resetMemberPassword(
+  actor: UserProfile,
+  member: Member,
+  newPassword: string
+): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can reset member passwords.');
+  const trimmed = newPassword.trim();
+  if (trimmed.length < FIELD_LIMITS.PASSWORD_MIN || trimmed.length > FIELD_LIMITS.PASSWORD_MAX) {
+    throw new Error(`Password must be ${FIELD_LIMITS.PASSWORD_MIN}–${FIELD_LIMITS.PASSWORD_MAX} characters.`);
+  }
+  const { salt, hash } = await hashPassword(trimmed);
+  const nowIso = new Date().toISOString();
   if (!isCloudSession()) {
     const store = readLocalStore();
-    store.members = store.members.map((m) => (m.id === member.id ? { ...m, status: nextStatus } : m));
-    appendLocalAudit(store, actor, nextStatus === 'inactive' ? 'Deactivated member' : 'Reactivated member', 'members', member.id, member.memberCode);
+    store.credentials[member.id] = {
+      memberId: member.id,
+      passwordSalt: salt,
+      passwordHash: hash,
+      updatedAt: nowIso,
+    };
+    store.members = store.members.map((m) =>
+      m.id === member.id ? { ...m, hasPassword: true, passwordUpdatedAt: nowIso } : m
+    );
+    appendLocalAudit(store, actor, 'Reset member password', 'members', member.id, `Password reset for ${member.memberCode}`);
+    writeLocalStore(store);
+    return;
+  }
+  try {
+    await setDoc(doc(db, 'members', member.id, 'private', 'credentials'), {
+      memberId: member.id,
+      passwordSalt: salt,
+      passwordHash: hash,
+      updatedAt: nowIso,
+    });
+    await updateDoc(doc(db, 'members', member.id), {
+      hasPassword: true,
+      passwordUpdatedAt: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+    await logAudit(actor, 'Reset member password', 'members', member.id, `Password reset for ${member.memberCode}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `members/${member.id}/private/credentials`);
+  }
+}
+
+export async function setMemberBlocked(
+  actor: UserProfile,
+  member: Member,
+  blocked: boolean
+): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can block or activate members.');
+  const nextStatus = blocked ? 'inactive' : computeMembershipStatus(member.expiryDate, 7, false);
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.members = store.members.map((m) =>
+      m.id === member.id ? { ...m, blocked, status: nextStatus } : m
+    );
+    appendLocalAudit(
+      store,
+      actor,
+      blocked ? 'Blocked member account' : 'Activated member account',
+      'members',
+      member.id,
+      member.memberCode
+    );
     writeLocalStore(store);
     return;
   }
   try {
     await updateDoc(doc(db, 'members', member.id), {
+      blocked,
       status: nextStatus,
       updatedAt: serverTimestamp(),
     });
-    await logAudit(actor, nextStatus === 'inactive' ? 'Deactivated member' : 'Reactivated member', 'members', member.id, member.memberCode);
+    await logAudit(
+      actor,
+      blocked ? 'Blocked member account' : 'Activated member account',
+      'members',
+      member.id,
+      member.memberCode
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `members/${member.id}`);
   }
+}
+
+export async function toggleMemberActive(actor: UserProfile, member: Member): Promise<void> {
+  await setMemberBlocked(actor, member, !(member.blocked || member.status === 'inactive'));
 }
 
 // Trainers CRUD
@@ -785,12 +1023,17 @@ export async function recordCheckIn(
   member: Member,
   method: AttendanceMethod,
   date = todayISO()
-): Promise<{ status: 'checked_in' | 'duplicate' | 'expired' | 'inactive'; record?: AttendanceRecord }> {
+): Promise<{ status: 'checked_in' | 'duplicate' | 'expired' | 'inactive' | 'blocked' | 'forbidden'; record?: AttendanceRecord }> {
+  if (actor.role === 'member' && actor.memberId !== member.id) {
+    return { status: 'forbidden' };
+  }
+  if (member.blocked) return { status: 'blocked' };
   const liveStatus = member.status === 'inactive' ? 'inactive' : computeMembershipStatus(member.expiryDate, 7, false);
   if (liveStatus === 'inactive') return { status: 'inactive' };
   if (liveStatus === 'expired') return { status: 'expired' };
 
   const id = `${member.id}_${date}`;
+  const serverTimestampISO = new Date().toISOString();
   if (!isCloudSession()) {
     const store = readLocalStore();
     const existing = store.attendance.find((a) => a.id === id);
@@ -812,6 +1055,7 @@ export async function recordCheckIn(
       method,
       status: 'present',
       recordedBy: actor.displayName || actor.email,
+      serverTimestampISO,
     };
     store.attendance = [record, ...store.attendance.filter((a) => a.id !== id)];
     appendLocalAudit(store, actor, 'Member check-in', 'attendance', id, `${member.memberCode} via ${method.toUpperCase()} at ${checkInTime}`);
@@ -839,6 +1083,7 @@ export async function recordCheckIn(
       method,
       status: 'present' as const,
       recordedBy: actor.displayName || actor.email,
+      serverTimestampISO,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -852,6 +1097,9 @@ export async function recordCheckIn(
 }
 
 export async function recordCheckOut(actor: UserProfile, record: AttendanceRecord): Promise<void> {
+  if (actor.role === 'member' && actor.memberId !== record.memberId) {
+    throw new Error('You can only check out your own attendance.');
+  }
   const outTime = currentTimeStr();
   if (!isCloudSession()) {
     const store = readLocalStore();
@@ -874,7 +1122,9 @@ export async function recordCheckOut(actor: UserProfile, record: AttendanceRecor
 }
 
 export async function markMemberAbsent(actor: UserProfile, member: Member, date = todayISO()): Promise<void> {
+  if (actor.role === 'member') throw new Error('Members cannot mark absent status.');
   const id = `${member.id}_${date}`;
+  const serverTimestampISO = new Date().toISOString();
   if (!isCloudSession()) {
     const store = readLocalStore();
     const record: AttendanceRecord = {
@@ -891,6 +1141,7 @@ export async function markMemberAbsent(actor: UserProfile, member: Member, date 
       method: actor.role === 'trainer' ? 'trainer' : 'admin',
       status: 'absent',
       recordedBy: actor.displayName || actor.email,
+      serverTimestampISO,
     };
     store.attendance = [record, ...store.attendance.filter((a) => a.id !== id)];
     appendLocalAudit(store, actor, 'Marked absent', 'attendance', id, `${member.memberCode} on ${date}`);
@@ -912,10 +1163,106 @@ export async function markMemberAbsent(actor: UserProfile, member: Member, date 
       method: actor.role === 'trainer' ? 'trainer' : 'admin',
       status: 'absent',
       recordedBy: actor.displayName || actor.email,
+      serverTimestampISO,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
     await logAudit(actor, 'Marked absent', 'attendance', id, `${member.memberCode} on ${date}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `attendance/${id}`);
+  }
+}
+
+// Owner-only manual attendance correction
+export async function correctAttendanceRecord(
+  actor: UserProfile,
+  member: Member,
+  date: string,
+  input: {
+    status: AttendanceStatus;
+    checkInTime: string;
+    checkOutTime: string;
+    note: string;
+  }
+): Promise<void> {
+  if (actor.role !== 'admin') {
+    throw new Error('Only the gym owner can correct attendance records.');
+  }
+  const id = `${member.id}_${date}`;
+  const cleanIn = sanitizeStr(input.checkInTime, 16);
+  const cleanOut = sanitizeStr(input.checkOutTime, 16);
+  const cleanNote = sanitizeStr(input.note, FIELD_LIMITS.CORRECTION_NOTE_MAX);
+  const correctedBy = sanitizeStr(actor.displayName || actor.email, FIELD_LIMITS.ID_MAX);
+  const serverTimestampISO = new Date().toISOString();
+
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    const record: AttendanceRecord = {
+      id,
+      memberId: member.id,
+      memberCode: member.memberCode,
+      memberName: member.fullName,
+      memberUserUid: member.userUid ?? '',
+      trainerId: member.trainerId ?? '',
+      trainerUid: member.trainerUid ?? '',
+      date,
+      checkInTime: input.status === 'present' ? cleanIn : '',
+      checkOutTime: input.status === 'present' ? cleanOut : '',
+      method: 'admin',
+      status: input.status,
+      recordedBy: correctedBy,
+      serverTimestampISO,
+      corrected: true,
+      correctedBy,
+      correctedNote: cleanNote,
+    };
+    store.attendance = [record, ...store.attendance.filter((a) => a.id !== id)];
+    appendLocalAudit(
+      store,
+      actor,
+      'Corrected attendance',
+      'attendance',
+      id,
+      `${member.memberCode} (${date}) → ${input.status}${cleanNote ? ` · ${cleanNote}` : ''}`
+    );
+    writeLocalStore(store);
+    return;
+  }
+  try {
+    const ref = doc(db, 'attendance', id);
+    const existingSnap = await getDoc(ref);
+    const basePayload = {
+      id,
+      memberId: member.id,
+      memberCode: member.memberCode,
+      memberName: member.fullName,
+      memberUserUid: member.userUid ?? '',
+      trainerId: member.trainerId ?? '',
+      trainerUid: member.trainerUid ?? '',
+      date,
+      checkInTime: input.status === 'present' ? cleanIn : '',
+      checkOutTime: input.status === 'present' ? cleanOut : '',
+      method: 'admin' as const,
+      status: input.status,
+      recordedBy: correctedBy,
+      serverTimestampISO,
+      corrected: true,
+      correctedBy,
+      correctedNote: cleanNote,
+      updatedAt: serverTimestamp(),
+    };
+    if (existingSnap.exists()) {
+      await updateDoc(ref, basePayload);
+    } else {
+      await setDoc(ref, { ...basePayload, createdAt: serverTimestamp() });
+    }
+    await logAudit(
+      actor,
+      'Corrected attendance',
+      'attendance',
+      id,
+      `${member.memberCode} (${date}) → ${input.status}${cleanNote ? ` · ${cleanNote}` : ''}`
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `attendance/${id}`);
   }

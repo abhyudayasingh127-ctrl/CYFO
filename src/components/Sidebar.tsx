@@ -188,25 +188,23 @@ export function Sidebar({
             {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             {(!collapsed || isMobile) && <span>{dark ? 'Light' : 'Dark'}</span>}
           </button>
-          {isLocalMode ? (
+          <button
+            type="button"
+            onClick={onSignOut}
+            title="Sign out"
+            className="flex-1 flex items-center justify-center gap-2 py-2 px-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            {(!collapsed || isMobile) && <span>Sign out</span>}
+          </button>
+          {isLocalMode && user.role === 'admin' && !collapsed && (
             <button
               type="button"
               onClick={onConnectCloud}
               title="Optional Google Cloud Sync"
-              className="flex-1 flex items-center justify-center gap-2 py-2 px-2 rounded-lg text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 transition-colors"
+              className="p-2 rounded-lg text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 transition-colors"
             >
               <Cloud className="w-3.5 h-3.5" />
-              {(!collapsed || isMobile) && <span>Cloud sync</span>}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onSignOut}
-              title="Sign out"
-              className="flex-1 flex items-center justify-center gap-2 py-2 px-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              {(!collapsed || isMobile) && <span>Sign out</span>}
             </button>
           )}
         </div>

@@ -3,7 +3,7 @@ import type { Timestamp } from 'firebase/firestore';
 export type UserRole = 'admin' | 'trainer' | 'member';
 export type PlanCategory = 'monthly' | 'quarterly' | 'half_yearly' | 'annual' | 'custom';
 export type MembershipStatus = 'active' | 'expiring_soon' | 'expired' | 'pending_renewal' | 'inactive';
-export type AttendanceMethod = 'admin' | 'trainer' | 'qr';
+export type AttendanceMethod = 'admin' | 'trainer' | 'qr' | 'self';
 export type AttendanceStatus = 'present' | 'absent';
 export type PaymentMethod = 'cash' | 'upi' | 'bank_transfer' | 'other';
 export type PaymentStatus = 'pending' | 'verified' | 'failed';
@@ -31,6 +31,9 @@ export const FIELD_LIMITS = {
   TX_REF_MAX: 80,
   SCHEDULE_MAX: 200,
   TAGLINE_MAX: 160,
+  CORRECTION_NOTE_MAX: 300,
+  PASSWORD_MIN: 4,
+  PASSWORD_MAX: 72,
 } as const;
 
 export const ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
@@ -104,8 +107,24 @@ export interface Member {
   trainerName?: string;
   fitnessGoals?: string;
   qrToken: string;
+  blocked?: boolean;
+  hasPassword?: boolean;
+  passwordUpdatedAt?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+export interface MemberCredentials {
+  memberId: string;
+  passwordSalt: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+
+export interface OwnerCredentials {
+  passwordSalt: string;
+  passwordHash: string;
+  updatedAt: string;
 }
 
 export interface MemberMedical {
@@ -145,6 +164,10 @@ export interface AttendanceRecord {
   method: AttendanceMethod;
   status: AttendanceStatus;
   recordedBy: string;
+  serverTimestampISO?: string;
+  corrected?: boolean;
+  correctedBy?: string;
+  correctedNote?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }

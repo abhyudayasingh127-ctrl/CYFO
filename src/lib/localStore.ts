@@ -4,9 +4,11 @@ import type {
   AuditLog,
   GymSettings,
   Member,
+  MemberCredentials,
   MemberMedical,
   Membership,
   MembershipPlan,
+  OwnerCredentials,
   Payment,
   Trainer,
   UserProfile,
@@ -21,6 +23,8 @@ export interface LocalStoreData {
   trainers: Trainer[];
   members: Member[];
   medical: Record<string, MemberMedical>;
+  credentials: Record<string, MemberCredentials>;
+  ownerAuth: OwnerCredentials | null;
   memberships: Membership[];
   attendance: AttendanceRecord[];
   payments: Payment[];
@@ -63,6 +67,8 @@ function createEmptyStore(): LocalStoreData {
     trainers: [],
     members: [],
     medical: {},
+    credentials: {},
+    ownerAuth: null,
     memberships: [],
     attendance: [],
     payments: [],
@@ -78,12 +84,24 @@ export function readLocalStore(): LocalStoreData {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return createEmptyStore();
     const parsed = JSON.parse(raw) as Partial<LocalStoreData>;
+    const creds = parsed.credentials && typeof parsed.credentials === 'object' ? parsed.credentials : {};
+    const members = Array.isArray(parsed.members)
+      ? parsed.members.map((m) => ({
+          ...m,
+          hasPassword: Boolean(m.hasPassword || creds[m.id]?.passwordHash),
+          blocked: Boolean(m.blocked),
+        }))
+      : [];
     return {
       profile: { ...createDefaultLocalProfile(), ...(parsed.profile ?? {}) },
       plans: Array.isArray(parsed.plans) ? parsed.plans : [],
       trainers: Array.isArray(parsed.trainers) ? parsed.trainers : [],
-      members: Array.isArray(parsed.members) ? parsed.members : [],
+      members,
       medical: parsed.medical && typeof parsed.medical === 'object' ? parsed.medical : {},
+      credentials: creds,
+      ownerAuth: parsed.ownerAuth && typeof parsed.ownerAuth === 'object' && parsed.ownerAuth.passwordHash
+        ? parsed.ownerAuth
+        : null,
       memberships: Array.isArray(parsed.memberships) ? parsed.memberships : [],
       attendance: Array.isArray(parsed.attendance) ? parsed.attendance : [],
       payments: Array.isArray(parsed.payments) ? parsed.payments : [],
@@ -116,22 +134,45 @@ export function updateLocalProfileName(displayName: string): UserProfile {
   return store.profile;
 }
 
-export function getLocalWorkspaceData() {
+export function getLocalWorkspaceData(scope?: { role: UserProfile['role']; memberId?: string }) {
   const store = readLocalStore();
   const warnDays = store.settings?.expiryWarningDays ?? 7;
-  const members = store.members.map((m) => ({
+  const normalizedMembers = store.members.map((m) => ({
     ...m,
+    hasPassword: Boolean(m.hasPassword || store.credentials[m.id]?.passwordHash),
+    blocked: Boolean(m.blocked),
     status: m.status === 'inactive' ? 'inactive' : computeMembershipStatus(m.expiryDate, warnDays, false),
   }));
-  const attendance = [...store.attendance].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-  const payments = [...store.payments].sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''));
+  const allAttendance = [...store.attendance].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const allPayments = [...store.payments].sort((a, b) => (b.paymentDate || '').localeCompare(a.paymentDate || ''));
+
+  // Strict member data isolation: a logged-in member only receives their own records
+  if (scope?.role === 'member' && scope.memberId) {
+    const mine = normalizedMembers.filter((m) => m.id === scope.memberId);
+    const myTrainerId = mine[0]?.trainerId;
+    return {
+      plans: store.plans,
+      trainers: myTrainerId ? store.trainers.filter((t) => t.id === myTrainerId) : [],
+      members: mine,
+      memberships: store.memberships.filter((ms) => ms.memberId === scope.memberId),
+      attendance: allAttendance.filter((a) => a.memberId === scope.memberId),
+      payments: allPayments.filter((p) => p.memberId === scope.memberId),
+      notifications: store.notifications.filter(
+        (n) => n.targetRole === 'all' || n.targetMemberId === scope.memberId
+      ),
+      auditLogs: [],
+      settings: store.settings,
+      seeded: store.seeded,
+    };
+  }
+
   return {
     plans: store.plans,
     trainers: store.trainers,
-    members,
+    members: normalizedMembers,
     memberships: store.memberships,
-    attendance,
-    payments,
+    attendance: allAttendance,
+    payments: allPayments,
     notifications: store.notifications,
     auditLogs: store.auditLogs,
     settings: store.settings,
@@ -167,6 +208,10 @@ export function importLocalBackupPayload(rawJson: string): { ok: boolean; error?
       trainers: Array.isArray(parsed.trainers) ? parsed.trainers : base.trainers,
       members: Array.isArray(parsed.members) ? parsed.members : base.members,
       medical: parsed.medical && typeof parsed.medical === 'object' ? parsed.medical : base.medical,
+      credentials: parsed.credentials && typeof parsed.credentials === 'object' ? parsed.credentials : base.credentials,
+      ownerAuth: parsed.ownerAuth && typeof parsed.ownerAuth === 'object' && parsed.ownerAuth.passwordHash
+        ? parsed.ownerAuth
+        : base.ownerAuth,
       memberships: Array.isArray(parsed.memberships) ? parsed.memberships : base.memberships,
       attendance: Array.isArray(parsed.attendance) ? parsed.attendance : base.attendance,
       payments: Array.isArray(parsed.payments) ? parsed.payments : base.payments,

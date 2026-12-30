@@ -133,8 +133,16 @@ export function getStatusMeta(status: string): { label: string; colorClass: stri
     case 'expired':
     case 'failed':
     case 'absent':
+    case 'blocked':
       return {
-        label: status === 'failed' ? 'Failed' : status === 'absent' ? 'Absent' : 'Expired',
+        label:
+          status === 'failed'
+            ? 'Failed'
+            : status === 'absent'
+            ? 'Absent'
+            : status === 'blocked'
+            ? 'Blocked'
+            : 'Expired',
         colorClass: 'text-rose-600 dark:text-rose-400',
       };
     default:

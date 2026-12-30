@@ -1,6 +1,8 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
+import { CheckCircle2, LogOut } from 'lucide-react';
 import { Avatar } from '../components/Avatar';
+import { recordCheckIn, recordCheckOut } from '../lib/db';
 import type {
   AppNotification,
   AttendanceRecord,
@@ -27,6 +29,8 @@ interface MemberDashboardProps {
   payments: Payment[];
   notifications: AppNotification[];
   settings: GymSettings | null;
+  onRefresh: () => Promise<void>;
+  onToast: (msg: string, tone?: 'success' | 'error') => void;
 }
 
 export function MemberDashboard({
@@ -37,9 +41,53 @@ export function MemberDashboard({
   payments,
   notifications,
   settings,
+  onRefresh,
+  onToast,
 }: MemberDashboardProps) {
+  const [busy, setBusy] = useState(false);
   const today = todayISO();
   const currency = settings?.currency ?? 'INR';
+  const todayRec = attendance.find((a) => a.date === today);
+
+  const handleMarkSelf = async () => {
+    if (!member) return;
+    setBusy(true);
+    try {
+      const res = await recordCheckIn(user, member, 'self', today);
+      if (res.status === 'duplicate') {
+        onToast(`Already checked in today at ${res.record?.checkInTime}.`, 'error');
+      } else if (res.status === 'blocked') {
+        onToast('Your account is blocked. Contact the gym owner.', 'error');
+      } else if (res.status === 'expired') {
+        onToast('Your membership has expired. Contact the desk to renew.', 'error');
+      } else if (res.status === 'inactive') {
+        onToast('Your account is inactive.', 'error');
+      } else if (res.status === 'forbidden') {
+        onToast('You can only mark your own attendance.', 'error');
+      } else {
+        await onRefresh();
+        onToast(`Attendance marked at ${res.record?.checkInTime}!`);
+      }
+    } catch {
+      onToast('Could not mark attendance.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelfCheckOut = async () => {
+    if (!todayRec) return;
+    setBusy(true);
+    try {
+      await recordCheckOut(user, todayRec);
+      await onRefresh();
+      onToast('Checked out successfully.');
+    } catch {
+      onToast('Could not record check-out.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const daysLeft = member ? daysBetweenISO(today, member.expiryDate) : 0;
   const pendingAmount = payments
@@ -107,11 +155,11 @@ export function MemberDashboard({
     );
   }
 
-  const st = getStatusMeta(member.status);
+  const st = getStatusMeta(member.blocked ? 'blocked' : member.status);
 
   return (
     <div className="space-y-6">
-      {/* Top profile + QR pass hero */}
+      {/* Top profile + Self Attendance + QR pass hero */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
         <div className="flex items-center gap-4 min-w-0">
           <Avatar name={member.fullName} src={member.photoUrl} size="lg" />
@@ -125,6 +173,45 @@ export function MemberDashboard({
             <p className={`text-xs font-semibold mt-1 ${st.colorClass}`}>
               {st.label} · {member.planName}
             </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {!todayRec && (
+                <button
+                  type="button"
+                  disabled={busy || Boolean(member.blocked) || member.status === 'expired' || member.status === 'inactive'}
+                  onClick={() => void handleMarkSelf()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-45 text-white text-xs font-semibold"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {busy ? 'Marking...' : 'Mark My Attendance'}
+                </button>
+              )}
+              {todayRec && todayRec.status === 'present' && !todayRec.checkOutTime && (
+                <>
+                  <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                    Checked in at {todayRec.checkInTime}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleSelfCheckOut()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-cyan-500/40 text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/10 text-xs font-semibold"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Check Out
+                  </button>
+                </>
+              )}
+              {todayRec && todayRec.status === 'present' && todayRec.checkOutTime && (
+                <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                  Today complete · {todayRec.checkInTime} → {todayRec.checkOutTime}
+                </span>
+              )}
+              {todayRec && todayRec.status === 'absent' && (
+                <span className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                  Marked absent today
+                </span>
+              )}
+            </div>
           </div>
         </div>
         <div className="p-2.5 bg-white rounded-xl border border-slate-200 shrink-0">

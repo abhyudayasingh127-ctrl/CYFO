@@ -2,10 +2,18 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { Menu, Search, Bell } from 'lucide-react';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
-import { fetchWorkspaceData, syncUserProfile } from './lib/db';
+import {
+  authenticateMemberByIdPassword,
+  fetchWorkspaceData,
+  hasLocalOwnerPassword,
+  setupLocalOwnerPassword,
+  syncUserProfile,
+  verifyLocalOwnerPassword,
+} from './lib/db';
 import { getLocalProfile } from './lib/localStore';
 import { seedInitialGymData } from './lib/seed';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { LoginScreen } from './components/LoginScreen';
 import { Sidebar } from './components/Sidebar';
 import { CyfoLogo } from './components/CyfoLogo';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -36,8 +44,10 @@ import type {
 
 function CyfoApp() {
   const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [isLocalMode, setIsLocalMode] = useState(true);
+  const [ownerPassConfigured, setOwnerPassConfigured] = useState(() => hasLocalOwnerPassword());
   const [rolePreview, setRolePreview] = useState<UserRole | null>(null);
   const [activePage, setActivePage] = useState<NavPage>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -79,28 +89,24 @@ function CyfoApp() {
     localStorage.setItem('cyfo_theme', dark ? 'dark' : 'light');
   }, [dark]);
 
-  // Auth listener — opens directly in local mode when no Google session is active
+  // Auth listener — supports Google Cloud session when active; otherwise requires Member or Owner login
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      setOwnerPassConfigured(hasLocalOwnerPassword());
       if (!fbUser) {
-        setIsLocalMode(true);
-        setUser(getLocalProfile());
-        setRolePreview(null);
+        // Keep active local Owner or Member session in React memory until sign-out
         setAuthReady(true);
         return;
       }
       try {
+        setAuthError(null);
         const profile = await syncUserProfile();
         if (profile) {
           setIsLocalMode(false);
           setUser(profile);
-        } else {
-          setIsLocalMode(true);
-          setUser(getLocalProfile());
         }
-      } catch {
-        setIsLocalMode(true);
-        setUser(getLocalProfile());
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : 'Unable to verify cloud account.');
       } finally {
         setAuthReady(true);
       }
@@ -123,7 +129,7 @@ function CyfoApp() {
       setAuditLogs(data.auditLogs);
       setSettings(data.settings);
       setSeeded(data.seeded);
-      if (isLocalMode) {
+      if (isLocalMode && user.role === 'admin') {
         const localProfile = getLocalProfile();
         if (localProfile.displayName !== user.displayName) {
           setUser(localProfile);
@@ -142,26 +148,68 @@ function CyfoApp() {
     }
   }, [authReady, user, refreshData]);
 
+  const handleMemberSignIn = async (memberCode: string, password: string) => {
+    setAuthError(null);
+    const { user: memberUser } = await authenticateMemberByIdPassword(memberCode, password);
+    setIsLocalMode(true);
+    setRolePreview(null);
+    setActivePage('dashboard');
+    setUser(memberUser);
+  };
+
+  const handleOwnerPasswordSignIn = async (password: string) => {
+    setAuthError(null);
+    const ownerProfile = await verifyLocalOwnerPassword(password);
+    setIsLocalMode(true);
+    setRolePreview(null);
+    setActivePage('dashboard');
+    setUser(ownerProfile);
+  };
+
+  const handleOwnerPasswordSetup = async (password: string) => {
+    setAuthError(null);
+    const ownerProfile = await setupLocalOwnerPassword(password);
+    setOwnerPassConfigured(true);
+    setIsLocalMode(true);
+    setRolePreview(null);
+    setActivePage('dashboard');
+    setUser(ownerProfile);
+    showToast('Owner password saved. Welcome to CYFO.');
+  };
+
   const handleConnectCloud = async () => {
+    setAuthError(null);
     try {
       await signInWithGoogle();
       showToast('Google Cloud Sync connected.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (msg.includes('unauthorized-domain')) {
-        showToast('Cloud sync needs this domain added in Firebase Console. Local storage stays active.', 'error');
+        showToast('Cloud sync needs this domain added in Firebase Console.', 'error');
       } else {
-        showToast('Staying in local storage mode.', 'error');
+        showToast('Google sign-in cancelled.', 'error');
       }
+      throw err;
     }
   };
 
   const handleSignOut = async () => {
-    await signOutUser();
+    if (auth.currentUser) {
+      await signOutUser();
+    }
+    setUser(null);
+    setRolePreview(null);
     setActivePage('dashboard');
     setIsLocalMode(true);
-    setUser(getLocalProfile());
-    showToast('Switched to local storage mode.');
+    setMembers([]);
+    setMemberships([]);
+    setAttendance([]);
+    setPayments([]);
+    setTrainers([]);
+    setPlans([]);
+    setNotifications([]);
+    setAuditLogs([]);
+    setOwnerPassConfigured(hasLocalOwnerPassword());
   };
 
   const handleSeed = async () => {
@@ -188,16 +236,32 @@ function CyfoApp() {
     [notifications]
   );
 
-  // Member portal scoped preview record (for real member OR admin previewing member view)
-  const previewMember = members.find((m) => (user?.role === 'member' ? m.userUid === user.uid : true)) ?? members[0];
+  // Member portal scoped record (strictly matched by memberId or linked cloud userUid)
+  const previewMember =
+    user?.role === 'member'
+      ? members.find((m) => (user.memberId ? m.id === user.memberId : m.userUid === user.uid))
+      : members[0];
   const previewTrainer = trainers.find((t) => t.id === previewMember?.trainerId);
 
-  if (!authReady || !user) {
+  if (!authReady) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#080C14] gap-4">
         <CyfoLogo />
         <p className="text-xs text-slate-400">Train Smart. Track Progress. Stay Strong.</p>
       </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <LoginScreen
+        hasOwnerPassword={ownerPassConfigured}
+        onMemberSignIn={handleMemberSignIn}
+        onOwnerPasswordSignIn={handleOwnerPasswordSignIn}
+        onOwnerPasswordSetup={handleOwnerPasswordSetup}
+        onGoogleSignIn={handleConnectCloud}
+        error={authError}
+      />
     );
   }
 
@@ -319,10 +383,12 @@ function CyfoApp() {
                   payments={previewMember ? payments.filter((p) => p.memberId === previewMember.id) : payments}
                   notifications={notifications}
                   settings={settings}
+                  onRefresh={refreshData}
+                  onToast={showToast}
                 />
               )}
 
-              {activePage === 'members' && (
+              {activePage === 'members' && effectiveRole !== 'member' && (
                 <MembersView
                   user={user}
                   isAdmin={isAdminEffective}

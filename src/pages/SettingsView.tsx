@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Download, Save, Upload } from 'lucide-react';
+import { Download, Save, Upload, KeyRound } from 'lucide-react';
 import type {
   AuditLog,
   GymSettings,
@@ -9,7 +9,7 @@ import type {
   Trainer,
   UserProfile,
 } from '../types/cyfo';
-import { saveGymSettings, updateOwnUserProfile } from '../lib/db';
+import { changeLocalOwnerPassword, saveGymSettings, updateOwnUserProfile } from '../lib/db';
 import {
   exportLocalBackupPayload,
   importLocalBackupPayload,
@@ -54,7 +54,27 @@ export function SettingsView({
   const [expiryWarningDays, setExpiryWarningDays] = useState(settings?.expiryWarningDays ?? 7);
   const [whatsappEnabled, setWhatsappEnabled] = useState(settings?.whatsappEnabled ?? true);
   const [whatsappNumber, setWhatsappNumber] = useState(settings?.whatsappNumber ?? '');
+  const [currentOwnerPass, setCurrentOwnerPass] = useState('');
+  const [newOwnerPass, setNewOwnerPass] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const isMemberReadOnly = user.role === 'member';
+
+  const handleSaveOwnerPass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await changeLocalOwnerPassword(user, currentOwnerPass, newOwnerPass);
+      setCurrentOwnerPass('');
+      setNewOwnerPass('');
+      await onRefresh();
+      onToast('Owner password updated.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not update owner password.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -172,7 +192,7 @@ export function SettingsView({
         )}
       </div>
 
-      {/* Personal profile */}
+      {/* Personal profile (read-only for members) */}
       <form
         onSubmit={handleSaveProfile}
         className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4 max-w-2xl"
@@ -181,7 +201,14 @@ export function SettingsView({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
             Display name
-            <input required value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white" />
+            <input
+              required
+              readOnly={isMemberReadOnly}
+              disabled={isMemberReadOnly}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-70 text-sm text-slate-900 dark:text-white"
+            />
           </label>
           <div className="text-xs font-medium text-slate-600 dark:text-slate-300">
             Account email
@@ -190,12 +217,57 @@ export function SettingsView({
             </p>
           </div>
         </div>
-        <p className="text-xs font-mono text-slate-500">Role: {user.role} · UID: {user.uid}</p>
-        <button type="submit" disabled={saving} className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium">
-          <Save className="w-4 h-4" />
-          Save profile
-        </button>
+        <p className="text-xs font-mono text-slate-500">
+          Role: {user.role} · UID: {user.uid}
+          {isMemberReadOnly ? ' · Managed by gym owner (read-only)' : ''}
+        </p>
+        {!isMemberReadOnly && (
+          <button type="submit" disabled={saving} className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium">
+            <Save className="w-4 h-4" />
+            Save profile
+          </button>
+        )}
       </form>
+
+      {/* Owner Password Change (Local Mode) */}
+      {isAdmin && isLocalMode && (
+        <form
+          onSubmit={handleSaveOwnerPass}
+          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-6 space-y-4 max-w-2xl"
+        >
+          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-cyan-500" />
+            Owner login password
+          </h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              Current password
+              <input
+                required
+                type="password"
+                value={currentOwnerPass}
+                onChange={(e) => setCurrentOwnerPass(e.target.value)}
+                className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              New password
+              <input
+                required
+                minLength={4}
+                type="password"
+                value={newOwnerPass}
+                onChange={(e) => setNewOwnerPass(e.target.value)}
+                className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+              />
+            </label>
+          </div>
+          <button type="submit" disabled={saving} className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 dark:bg-cyan-600 hover:bg-slate-800 dark:hover:bg-cyan-500 text-white text-sm font-medium">
+            <KeyRound className="w-4 h-4" />
+            Update owner password
+          </button>
+        </form>
+      )}
 
       {/* Gym Settings (Admin only) */}
       {isAdmin && (

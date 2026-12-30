@@ -1,5 +1,18 @@
 import { useMemo, useState } from 'react';
-import { Plus, Search, Eye, Pencil, Trash2, Power, ShieldAlert } from 'lucide-react';
+import {
+  Plus,
+  Search,
+  Eye,
+  Pencil,
+  Trash2,
+  ShieldAlert,
+  KeyRound,
+  Ban,
+  CheckCircle2,
+  RefreshCw,
+  Copy,
+  Check,
+} from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Avatar } from '../components/Avatar';
 import { Modal, ConfirmDialog } from '../components/Modal';
@@ -16,13 +29,16 @@ import {
   buildMemberQrPayload,
   formatDateShort,
   getStatusMeta,
+  makeMemberCode,
   todayISO,
 } from '../lib/utils';
+import { generateTemporaryPassword } from '../lib/crypto';
 import {
   deleteMember,
   fetchMemberMedical,
+  resetMemberPassword,
   saveMember,
-  toggleMemberActive,
+  setMemberBlocked,
 } from '../lib/db';
 
 interface MembersViewProps {
@@ -51,15 +67,21 @@ export function MembersView({
   onToast,
 }: MembersViewProps) {
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | Member['status']>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'blocked' | Member['status']>('all');
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Member | null>(null);
   const [viewing, setViewing] = useState<Member | null>(null);
   const [viewingMedical, setViewingMedical] = useState<MemberMedical | null>(null);
   const [deleting, setDeleting] = useState<Member | null>(null);
+  const [resetting, setResetting] = useState<Member | null>(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [resetSaving, setResetSaving] = useState(false);
+  const [copiedCreds, setCopiedCreds] = useState(false);
   const [saving, setSaving] = useState(false);
 
   // Form state
+  const [memberCodeInput, setMemberCodeInput] = useState('');
+  const [memberPasswordInput, setMemberPasswordInput] = useState('');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [mobile, setMobile] = useState('');
@@ -80,7 +102,11 @@ export function MembersView({
 
   const filtered = useMemo(() => {
     return members.filter((m) => {
-      if (statusFilter !== 'all' && m.status !== statusFilter) return false;
+      if (statusFilter === 'blocked') {
+        if (!m.blocked) return false;
+      } else if (statusFilter !== 'all' && m.status !== statusFilter) {
+        return false;
+      }
       if (!effectiveQuery) return true;
       return (
         m.fullName.toLowerCase().includes(effectiveQuery) ||
@@ -96,6 +122,8 @@ export function MembersView({
 
   const openAdd = () => {
     setEditing(null);
+    setMemberCodeInput(makeMemberCode(members.length));
+    setMemberPasswordInput(generateTemporaryPassword(8));
     setFullName('');
     setEmail('');
     setMobile('');
@@ -116,6 +144,8 @@ export function MembersView({
 
   const openEdit = async (m: Member) => {
     setEditing(m);
+    setMemberCodeInput(m.memberCode);
+    setMemberPasswordInput('');
     setFullName(m.fullName);
     setEmail(m.email);
     setMobile(m.mobile);
@@ -163,10 +193,12 @@ export function MembersView({
     setSaving(true);
     try {
       const trainer = trainers.find((t) => t.id === trainerId);
-      await saveMember(
+      const saved = await saveMember(
         user,
         {
           existing: editing ?? undefined,
+          memberCode: memberCodeInput,
+          password: memberPasswordInput || undefined,
           fullName,
           email,
           mobile,
@@ -188,9 +220,16 @@ export function MembersView({
       );
       setFormOpen(false);
       await onRefresh();
-      onToast(editing ? 'Member profile updated.' : 'Member registered successfully.');
-    } catch {
-      onToast('Could not save member record. Check required fields and permissions.', 'error');
+      onToast(
+        editing
+          ? `Member ${saved.memberCode} updated.`
+          : `Member ${saved.memberCode} registered with login credentials.`
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Could not save member record. Check required fields.',
+        'error'
+      );
     } finally {
       setSaving(false);
     }
@@ -208,13 +247,47 @@ export function MembersView({
     }
   };
 
-  const handleToggleActive = async (m: Member) => {
+  const handleToggleBlocked = async (m: Member) => {
+    const nextBlocked = !m.blocked;
     try {
-      await toggleMemberActive(user, m);
+      await setMemberBlocked(user, m, nextBlocked);
       await onRefresh();
-      onToast(m.status === 'inactive' ? 'Member reactivated.' : 'Member deactivated.');
+      onToast(nextBlocked ? `${m.memberCode} blocked from logging in.` : `${m.memberCode} activated.`);
     } catch {
       onToast('Could not update member status.', 'error');
+    }
+  };
+
+  const openResetPassword = (m: Member) => {
+    setResetting(m);
+    setResetPasswordValue(generateTemporaryPassword(8));
+    setCopiedCreds(false);
+  };
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetting) return;
+    setResetSaving(true);
+    try {
+      await resetMemberPassword(user, resetting, resetPasswordValue);
+      await onRefresh();
+      onToast(`Password updated for ${resetting.memberCode}.`);
+      setResetting(null);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not reset password.', 'error');
+    } finally {
+      setResetSaving(false);
+    }
+  };
+
+  const handleCopyCredentials = async (code: string, pass: string) => {
+    try {
+      await navigator.clipboard.writeText(`CYFO Login\nMember ID: ${code}\nPassword: ${pass}`);
+      setCopiedCreds(true);
+      onToast('Member ID & password copied.');
+      setTimeout(() => setCopiedCreds(false), 2000);
+    } catch {
+      onToast('Copy failed. Please select and copy manually.', 'error');
     }
   };
 
@@ -263,6 +336,7 @@ export function MembersView({
             ['active', 'Active'],
             ['expiring_soon', 'Expiring'],
             ['expired', 'Expired'],
+            ['blocked', 'Blocked'],
             ['inactive', 'Inactive'],
           ] as const).map(([key, label]) => (
             <button
@@ -302,7 +376,7 @@ export function MembersView({
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {filtered.map((m) => {
-                  const st = getStatusMeta(m.status);
+                  const st = getStatusMeta(m.blocked ? 'blocked' : m.status);
                   return (
                     <tr key={m.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                       <td className="px-5 py-3">
@@ -312,6 +386,9 @@ export function MembersView({
                             <p className="font-medium text-slate-900 dark:text-white truncate">{m.fullName}</p>
                             <p className="text-xs text-slate-500 font-mono truncate">
                               {m.memberCode} · {m.mobile}
+                            </p>
+                            <p className={`text-[11px] font-mono ${m.hasPassword ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                              {m.hasPassword ? 'Login ready' : 'No password set'}
                             </p>
                           </div>
                         </div>
@@ -348,11 +425,23 @@ export function MembersView({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => void handleToggleActive(m)}
-                                title={m.status === 'inactive' ? 'Reactivate' : 'Deactivate'}
-                                className="p-2 rounded-lg text-slate-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                onClick={() => openResetPassword(m)}
+                                title="Set / Reset password"
+                                className="p-2 rounded-lg text-slate-500 hover:text-cyan-600 dark:hover:text-cyan-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                               >
-                                <Power className="w-4 h-4" />
+                                <KeyRound className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleBlocked(m)}
+                                title={m.blocked ? 'Activate account' : 'Block account'}
+                                className={`p-2 rounded-lg transition-colors ${
+                                  m.blocked
+                                    ? 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10'
+                                    : 'text-slate-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                {m.blocked ? <CheckCircle2 className="w-4 h-4" /> : <Ban className="w-4 h-4" />}
                               </button>
                               <button
                                 type="button"
@@ -385,6 +474,37 @@ export function MembersView({
       >
         <form onSubmit={handleSave} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              Unique Member ID *
+              <input
+                required
+                value={memberCodeInput}
+                onChange={(e) => setMemberCodeInput(e.target.value.toUpperCase())}
+                placeholder="CYFO-1005"
+                className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono uppercase text-slate-900 dark:text-white"
+              />
+            </label>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              {editing ? 'New Password (leave blank to keep)' : 'Login Password *'}
+              <div className="mt-1 flex items-center gap-1.5">
+                <input
+                  required={!editing}
+                  minLength={4}
+                  value={memberPasswordInput}
+                  onChange={(e) => setMemberPasswordInput(e.target.value)}
+                  placeholder={editing ? 'Unchanged' : 'Min 4 characters'}
+                  className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setMemberPasswordInput(generateTemporaryPassword(8))}
+                  title="Generate random password"
+                  className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+              </div>
+            </label>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
               Full name *
               <input
@@ -631,6 +751,68 @@ export function MembersView({
               )}
             </div>
           </div>
+        )}
+      </Modal>
+
+      {/* Reset Member Password Modal */}
+      <Modal
+        open={Boolean(resetting)}
+        onClose={() => setResetting(null)}
+        title={resetting ? `Reset password · ${resetting.memberCode}` : 'Reset password'}
+        subtitle={resetting ? `Set a new login password for ${resetting.fullName}` : undefined}
+        maxWidthClass="max-w-md"
+      >
+        {resetting && (
+          <form onSubmit={handleResetPassword} className="space-y-4">
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3 text-xs space-y-1">
+              <p className="text-slate-500">Member ID (for login)</p>
+              <p className="font-mono font-semibold text-slate-900 dark:text-white">{resetting.memberCode}</p>
+            </div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
+              New password *
+              <div className="mt-1 flex items-center gap-2">
+                <input
+                  required
+                  minLength={4}
+                  value={resetPasswordValue}
+                  onChange={(e) => setResetPasswordValue(e.target.value)}
+                  className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => setResetPasswordValue(generateTemporaryPassword(8))}
+                  title="Generate password"
+                  className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+              </div>
+            </label>
+            <button
+              type="button"
+              onClick={() => void handleCopyCredentials(resetting.memberCode, resetPasswordValue)}
+              className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              {copiedCreds ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedCreds ? 'Copied ID & Password' : 'Copy Member ID & Password'}
+            </button>
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setResetting(null)}
+                className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={resetSaving}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-medium"
+              >
+                {resetSaving ? 'Updating...' : 'Update password'}
+              </button>
+            </div>
+          </form>
         )}
       </Modal>
 
