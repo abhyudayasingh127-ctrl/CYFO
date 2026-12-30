@@ -3,9 +3,9 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { Menu, Search, Bell } from 'lucide-react';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import { fetchWorkspaceData, syncUserProfile } from './lib/db';
+import { getLocalProfile } from './lib/localStore';
 import { seedInitialGymData } from './lib/seed';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { LoginScreen } from './components/LoginScreen';
 import { Sidebar } from './components/Sidebar';
 import { CyfoLogo } from './components/CyfoLogo';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -36,8 +36,8 @@ import type {
 
 function CyfoApp() {
   const [authReady, setAuthReady] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [isLocalMode, setIsLocalMode] = useState(true);
   const [rolePreview, setRolePreview] = useState<UserRole | null>(null);
   const [activePage, setActivePage] = useState<NavPage>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -79,22 +79,28 @@ function CyfoApp() {
     localStorage.setItem('cyfo_theme', dark ? 'dark' : 'light');
   }, [dark]);
 
-  // Auth listener
+  // Auth listener — opens directly in local mode when no Google session is active
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
-        setUser(null);
+        setIsLocalMode(true);
+        setUser(getLocalProfile());
         setRolePreview(null);
         setAuthReady(true);
         return;
       }
       try {
-        setAuthError(null);
         const profile = await syncUserProfile();
-        setUser(profile);
-      } catch (err) {
-        setAuthError(err instanceof Error ? err.message : 'Unable to verify account.');
-        setUser(null);
+        if (profile) {
+          setIsLocalMode(false);
+          setUser(profile);
+        } else {
+          setIsLocalMode(true);
+          setUser(getLocalProfile());
+        }
+      } catch {
+        setIsLocalMode(true);
+        setUser(getLocalProfile());
       } finally {
         setAuthReady(true);
       }
@@ -117,12 +123,18 @@ function CyfoApp() {
       setAuditLogs(data.auditLogs);
       setSettings(data.settings);
       setSeeded(data.seeded);
+      if (isLocalMode) {
+        const localProfile = getLocalProfile();
+        if (localProfile.displayName !== user.displayName) {
+          setUser(localProfile);
+        }
+      }
     } catch {
       showToast('Failed to load latest data. Please refresh.', 'error');
     } finally {
       setLoadingData(false);
     }
-  }, [user, effectiveRole, showToast]);
+  }, [user, effectiveRole, isLocalMode, showToast]);
 
   useEffect(() => {
     if (authReady && user) {
@@ -130,23 +142,26 @@ function CyfoApp() {
     }
   }, [authReady, user, refreshData]);
 
-  const handleSignIn = async () => {
-    setAuthError(null);
+  const handleConnectCloud = async () => {
     try {
       await signInWithGoogle();
+      showToast('Google Cloud Sync connected.');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign-in was cancelled.');
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('unauthorized-domain')) {
+        showToast('Cloud sync needs this domain added in Firebase Console. Local storage stays active.', 'error');
+      } else {
+        showToast('Staying in local storage mode.', 'error');
+      }
     }
   };
 
   const handleSignOut = async () => {
     await signOutUser();
     setActivePage('dashboard');
-    setMembers([]);
-    setPayments([]);
-    setAttendance([]);
-    setTrainers([]);
-    setPlans([]);
+    setIsLocalMode(true);
+    setUser(getLocalProfile());
+    showToast('Switched to local storage mode.');
   };
 
   const handleSeed = async () => {
@@ -177,17 +192,13 @@ function CyfoApp() {
   const previewMember = members.find((m) => (user?.role === 'member' ? m.userUid === user.uid : true)) ?? members[0];
   const previewTrainer = trainers.find((t) => t.id === previewMember?.trainerId);
 
-  if (!authReady) {
+  if (!authReady || !user) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#080C14] gap-4">
         <CyfoLogo />
         <p className="text-xs text-slate-400">Train Smart. Track Progress. Stay Strong.</p>
       </div>
     );
-  }
-
-  if (!user) {
-    return <LoginScreen onSignIn={handleSignIn} error={authError} />;
   }
 
   return (
@@ -205,6 +216,8 @@ function CyfoApp() {
         unreadCount={unreadCount}
         dark={dark}
         onToggleTheme={() => setDark((d) => !d)}
+        isLocalMode={isLocalMode}
+        onConnectCloud={() => void handleConnectCloud()}
         onSignOut={() => void handleSignOut()}
       />
 
@@ -403,6 +416,7 @@ function CyfoApp() {
                 <SettingsView
                   user={user}
                   isAdmin={isAdminEffective}
+                  isLocalMode={isLocalMode}
                   settings={settings}
                   auditLogs={auditLogs}
                   backupData={{ members, trainers, plans, payments }}

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Download, Save } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Download, Save, Upload } from 'lucide-react';
 import type {
   AuditLog,
   GymSettings,
@@ -10,11 +10,17 @@ import type {
   UserProfile,
 } from '../types/cyfo';
 import { saveGymSettings, updateOwnUserProfile } from '../lib/db';
+import {
+  exportLocalBackupPayload,
+  importLocalBackupPayload,
+  localTodayBackupName,
+} from '../lib/localStore';
 import { todayISO } from '../lib/utils';
 
 interface SettingsViewProps {
   user: UserProfile;
   isAdmin: boolean;
+  isLocalMode: boolean;
   settings: GymSettings | null;
   auditLogs: AuditLog[];
   backupData: {
@@ -30,12 +36,14 @@ interface SettingsViewProps {
 export function SettingsView({
   user,
   isAdmin,
+  isLocalMode,
   settings,
   auditLogs,
   backupData,
   onRefresh,
   onToast,
 }: SettingsViewProps) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [displayName, setDisplayName] = useState(user.displayName);
   const [gymName, setGymName] = useState(settings?.gymName ?? 'CYFO Performance Club');
   const [tagline, setTagline] = useState(settings?.tagline ?? 'Train Smart. Track Progress. Stay Strong.');
@@ -87,16 +95,35 @@ export function SettingsView({
   };
 
   const handleBackup = () => {
-    const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), ...backupData }, null, 2)], {
-      type: 'application/json',
-    });
+    const content = isLocalMode
+      ? exportLocalBackupPayload()
+      : JSON.stringify({ exportedAt: new Date().toISOString(), ...backupData }, null, 2);
+    const blob = new Blob([content], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cyfo_backup_${todayISO()}.json`;
+    a.download = isLocalMode ? localTodayBackupName() : `cyfo_backup_${todayISO()}.json`;
     a.click();
     URL.revokeObjectURL(url);
     onToast('Database backup JSON downloaded.');
+  };
+
+  const handleRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const res = importLocalBackupPayload(text);
+      if (!res.ok) {
+        onToast(res.error ?? 'Invalid backup file.', 'error');
+        return;
+      }
+      await onRefresh();
+      onToast('Backup restored successfully.');
+    } catch {
+      onToast('Could not read backup file.', 'error');
+    }
   };
 
   return (
@@ -107,18 +134,41 @@ export function SettingsView({
             Settings & Activity Logs
           </h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            Profile preferences, branding, WhatsApp reminders, and security audit trail.
+            {isLocalMode
+              ? 'Stored directly in this browser. Download a backup anytime to move or protect your records.'
+              : 'Profile preferences, branding, WhatsApp reminders, and security audit trail.'}
           </p>
         </div>
         {isAdmin && (
-          <button
-            type="button"
-            onClick={handleBackup}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F172A] text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-          >
-            <Download className="w-4 h-4" />
-            Download backup
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isLocalMode && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={(e) => void handleRestore(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F172A] text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <Upload className="w-4 h-4" />
+                  Restore backup
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={handleBackup}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F172A] text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Download className="w-4 h-4" />
+              Download backup
+            </button>
+          </div>
         )}
       </div>
 

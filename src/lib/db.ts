@@ -15,6 +15,13 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
+  appendLocalAudit,
+  getLocalWorkspaceData,
+  readLocalStore,
+  updateLocalProfileName,
+  writeLocalStore,
+} from './localStore';
+import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   FIELD_LIMITS,
   type AppNotification,
@@ -44,6 +51,8 @@ import {
   todayISO,
 } from './utils';
 
+const isCloudSession = (): boolean => Boolean(auth.currentUser);
+
 export async function logAudit(
   actor: UserProfile,
   action: string,
@@ -51,6 +60,12 @@ export async function logAudit(
   entityId: string,
   details: string
 ): Promise<void> {
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    appendLocalAudit(store, actor, action, module, entityId, details);
+    writeLocalStore(store);
+    return;
+  }
   const id = makeId('log');
   const path = 'audit_logs';
   try {
@@ -139,9 +154,14 @@ export async function syncUserProfile(): Promise<UserProfile | null> {
 }
 
 export async function updateOwnUserProfile(uid: string, displayName: string): Promise<void> {
+  const cleanName = sanitizeStr(displayName, FIELD_LIMITS.NAME_MAX);
+  if (!isCloudSession()) {
+    updateLocalProfileName(cleanName);
+    return;
+  }
   try {
     await updateDoc(doc(db, 'users', uid), {
-      displayName: sanitizeStr(displayName, FIELD_LIMITS.NAME_MAX),
+      displayName: cleanName,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -151,6 +171,9 @@ export async function updateOwnUserProfile(uid: string, displayName: string): Pr
 
 // Scoped reads respecting RBAC & Firestore Enterprise quota limits
 export async function fetchWorkspaceData(user: UserProfile, effectiveRole: UserRole) {
+  if (!isCloudSession()) {
+    return getLocalWorkspaceData();
+  }
   const isAdminUser = user.role === 'admin';
   const showAdminData = isAdminUser && effectiveRole !== 'member' && effectiveRole !== 'trainer';
 
@@ -309,6 +332,85 @@ export async function saveMember(
     updatedAt: serverTimestamp(),
   };
 
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    const localMember: Member = {
+      id,
+      memberCode,
+      userUid: String(memberDoc.userUid),
+      fullName: String(memberDoc.fullName),
+      photoUrl: String(memberDoc.photoUrl),
+      mobile: String(memberDoc.mobile),
+      email: String(memberDoc.email),
+      dob: String(memberDoc.dob),
+      address: String(memberDoc.address),
+      emergencyContact: String(memberDoc.emergencyContact),
+      joiningDate: String(memberDoc.joiningDate),
+      planId: input.plan.id,
+      planName: String(memberDoc.planName),
+      startDate: input.startDate,
+      expiryDate,
+      status,
+      trainerId: String(memberDoc.trainerId),
+      trainerUid: String(memberDoc.trainerUid),
+      trainerName: String(memberDoc.trainerName),
+      fitnessGoals: String(memberDoc.fitnessGoals),
+      qrToken,
+    };
+    if (isEdit) {
+      store.members = store.members.map((m) => (m.id === id ? localMember : m));
+    } else {
+      store.members = [localMember, ...store.members];
+      const msId = makeId('ms');
+      store.memberships = [
+        {
+          id: msId,
+          memberId: id,
+          memberCode,
+          memberName: localMember.fullName,
+          memberUserUid: localMember.userUid ?? '',
+          planId: input.plan.id,
+          planName: input.plan.name,
+          price: input.plan.price,
+          startDate: input.startDate,
+          endDate: expiryDate,
+          status: status === 'inactive' ? 'expired' : status,
+        },
+        ...store.memberships,
+      ];
+      store.notifications = [
+        {
+          id: makeId('ntf'),
+          title: sanitizeStr(`New member: ${localMember.fullName}`, FIELD_LIMITS.NOTIF_TITLE_MAX),
+          message: sanitizeStr(`${memberCode} enrolled in ${input.plan.name} through ${expiryDate}.`, FIELD_LIMITS.NOTIF_MSG_MAX),
+          type: 'new_member',
+          targetRole: 'admin',
+          targetMemberUid: '',
+          targetMemberId: id,
+          isRead: false,
+        },
+        ...store.notifications,
+      ];
+    }
+    if (input.medicalNotes !== undefined || input.allergies !== undefined) {
+      store.medical[id] = {
+        memberId: id,
+        medicalNotes: sanitizeStr(input.medicalNotes ?? '', FIELD_LIMITS.MEDICAL_MAX),
+        allergies: sanitizeStr(input.allergies ?? '', FIELD_LIMITS.ALLERGIES_MAX),
+      };
+    }
+    appendLocalAudit(
+      store,
+      actor,
+      isEdit ? 'Updated member' : 'Registered member',
+      'members',
+      id,
+      `${localMember.fullName} (${memberCode}) · ${input.plan.name}`
+    );
+    writeLocalStore(store);
+    return localMember;
+  }
+
   try {
     if (isEdit) {
       await updateDoc(doc(db, 'members', id), memberDoc);
@@ -368,6 +470,9 @@ export async function saveMember(
 }
 
 export async function fetchMemberMedical(memberId: string): Promise<MemberMedical | null> {
+  if (!isCloudSession()) {
+    return readLocalStore().medical[memberId] ?? null;
+  }
   try {
     const snap = await getDoc(doc(db, 'members', memberId, 'private', 'medical'));
     return snap.exists() ? (snap.data() as MemberMedical) : null;
@@ -377,6 +482,14 @@ export async function fetchMemberMedical(memberId: string): Promise<MemberMedica
 }
 
 export async function deleteMember(actor: UserProfile, member: Member): Promise<void> {
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.members = store.members.filter((m) => m.id !== member.id);
+    delete store.medical[member.id];
+    appendLocalAudit(store, actor, 'Deleted member', 'members', member.id, `${member.fullName} (${member.memberCode})`);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await deleteDoc(doc(db, 'members', member.id));
     await logAudit(actor, 'Deleted member', 'members', member.id, `${member.fullName} (${member.memberCode})`);
@@ -387,6 +500,13 @@ export async function deleteMember(actor: UserProfile, member: Member): Promise<
 
 export async function toggleMemberActive(actor: UserProfile, member: Member): Promise<void> {
   const nextStatus = member.status === 'inactive' ? computeMembershipStatus(member.expiryDate, 7, false) : 'inactive';
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.members = store.members.map((m) => (m.id === member.id ? { ...m, status: nextStatus } : m));
+    appendLocalAudit(store, actor, nextStatus === 'inactive' ? 'Deactivated member' : 'Reactivated member', 'members', member.id, member.memberCode);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await updateDoc(doc(db, 'members', member.id), {
       status: nextStatus,
@@ -437,6 +557,32 @@ export async function saveTrainer(
     rating: Math.min(5, Math.max(0, Number(input.rating ?? input.existing?.rating ?? 4.8))),
     updatedAt: serverTimestamp(),
   };
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    const localTrainer: Trainer = {
+      id,
+      trainerCode: String(payload.trainerCode),
+      userUid: String(payload.userUid),
+      fullName: String(payload.fullName),
+      photoUrl: String(payload.photoUrl),
+      email: String(payload.email),
+      mobile: String(payload.mobile),
+      specialization: String(payload.specialization),
+      schedule: String(payload.schedule),
+      shift: input.shift,
+      status: input.status,
+      joinedDate: input.joinedDate,
+      attendanceCount: Number(payload.attendanceCount),
+      lastCheckInDate: String(payload.lastCheckInDate),
+      rating: Number(payload.rating),
+    };
+    store.trainers = isEdit
+      ? store.trainers.map((t) => (t.id === id ? localTrainer : t))
+      : [localTrainer, ...store.trainers];
+    appendLocalAudit(store, actor, isEdit ? 'Updated trainer' : 'Added trainer', 'trainers', id, localTrainer.fullName);
+    writeLocalStore(store);
+    return;
+  }
   try {
     if (isEdit) {
       await updateDoc(doc(db, 'trainers', id), payload);
@@ -453,6 +599,17 @@ export async function saveTrainer(
 export async function markTrainerAttendance(actor: UserProfile, trainer: Trainer): Promise<'marked' | 'duplicate'> {
   const today = todayISO();
   if (trainer.lastCheckInDate === today) return 'duplicate';
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.trainers = store.trainers.map((t) =>
+      t.id === trainer.id
+        ? { ...t, attendanceCount: (t.attendanceCount ?? 0) + 1, lastCheckInDate: today }
+        : t
+    );
+    appendLocalAudit(store, actor, 'Trainer check-in', 'trainers', trainer.id, `${trainer.fullName} checked in ${today}`);
+    writeLocalStore(store);
+    return 'marked';
+  }
   try {
     await updateDoc(doc(db, 'trainers', trainer.id), {
       attendanceCount: (trainer.attendanceCount ?? 0) + 1,
@@ -467,6 +624,13 @@ export async function markTrainerAttendance(actor: UserProfile, trainer: Trainer
 }
 
 export async function deleteTrainer(actor: UserProfile, trainer: Trainer): Promise<void> {
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.trainers = store.trainers.filter((t) => t.id !== trainer.id);
+    appendLocalAudit(store, actor, 'Deleted trainer', 'trainers', trainer.id, trainer.fullName);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await deleteDoc(doc(db, 'trainers', trainer.id));
     await logAudit(actor, 'Deleted trainer', 'trainers', trainer.id, trainer.fullName);
@@ -500,6 +664,24 @@ export async function savePlan(
     isActive: input.isActive,
     updatedAt: serverTimestamp(),
   };
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    const localPlan: MembershipPlan = {
+      id,
+      name: String(payload.name),
+      durationDays: Number(payload.durationDays),
+      price: Number(payload.price),
+      benefits: String(payload.benefits),
+      category: input.category,
+      isActive: input.isActive,
+    };
+    store.plans = isEdit
+      ? store.plans.map((p) => (p.id === id ? localPlan : p))
+      : [...store.plans, localPlan];
+    appendLocalAudit(store, actor, isEdit ? 'Updated plan' : 'Created plan', 'memberships', id, localPlan.name);
+    writeLocalStore(store);
+    return;
+  }
   try {
     if (isEdit) {
       await updateDoc(doc(db, 'membership_plans', id), payload);
@@ -514,6 +696,13 @@ export async function savePlan(
 }
 
 export async function deletePlan(actor: UserProfile, plan: MembershipPlan): Promise<void> {
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.plans = store.plans.filter((p) => p.id !== plan.id);
+    appendLocalAudit(store, actor, 'Deleted plan', 'memberships', plan.id, plan.name);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await deleteDoc(doc(db, 'membership_plans', plan.id));
     await logAudit(actor, 'Deleted plan', 'memberships', plan.id, plan.name);
@@ -533,6 +722,33 @@ export async function renewMemberPlan(
   const endDate = addDaysISO(startDate, plan.durationDays);
   const status = computeMembershipStatus(endDate, warningDays, false);
   const msId = makeId('ms');
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.members = store.members.map((m) =>
+      m.id === member.id
+        ? { ...m, planId: plan.id, planName: plan.name, startDate, expiryDate: endDate, status }
+        : m
+    );
+    store.memberships = [
+      {
+        id: msId,
+        memberId: member.id,
+        memberCode: member.memberCode,
+        memberName: member.fullName,
+        memberUserUid: member.userUid ?? '',
+        planId: plan.id,
+        planName: plan.name,
+        price: plan.price,
+        startDate,
+        endDate,
+        status: status === 'inactive' ? 'active' : status,
+      },
+      ...store.memberships,
+    ];
+    appendLocalAudit(store, actor, 'Renewed membership', 'memberships', member.id, `${member.memberCode} · ${plan.name} → ${endDate}`);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await updateDoc(doc(db, 'members', member.id), {
       planId: plan.id,
@@ -575,6 +791,33 @@ export async function recordCheckIn(
   if (liveStatus === 'expired') return { status: 'expired' };
 
   const id = `${member.id}_${date}`;
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    const existing = store.attendance.find((a) => a.id === id);
+    if (existing && existing.status === 'present') {
+      return { status: 'duplicate', record: existing };
+    }
+    const checkInTime = currentTimeStr();
+    const record: AttendanceRecord = {
+      id,
+      memberId: member.id,
+      memberCode: member.memberCode,
+      memberName: member.fullName,
+      memberUserUid: member.userUid ?? '',
+      trainerId: member.trainerId ?? '',
+      trainerUid: member.trainerUid ?? '',
+      date,
+      checkInTime,
+      checkOutTime: '',
+      method,
+      status: 'present',
+      recordedBy: actor.displayName || actor.email,
+    };
+    store.attendance = [record, ...store.attendance.filter((a) => a.id !== id)];
+    appendLocalAudit(store, actor, 'Member check-in', 'attendance', id, `${member.memberCode} via ${method.toUpperCase()} at ${checkInTime}`);
+    writeLocalStore(store);
+    return { status: 'checked_in', record };
+  }
   const ref = doc(db, 'attendance', id);
   try {
     const existing = await getDoc(ref);
@@ -610,6 +853,15 @@ export async function recordCheckIn(
 
 export async function recordCheckOut(actor: UserProfile, record: AttendanceRecord): Promise<void> {
   const outTime = currentTimeStr();
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.attendance = store.attendance.map((a) =>
+      a.id === record.id ? { ...a, checkOutTime: outTime } : a
+    );
+    appendLocalAudit(store, actor, 'Member check-out', 'attendance', record.id, `${record.memberCode} at ${outTime}`);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await updateDoc(doc(db, 'attendance', record.id), {
       checkOutTime: outTime,
@@ -623,6 +875,28 @@ export async function recordCheckOut(actor: UserProfile, record: AttendanceRecor
 
 export async function markMemberAbsent(actor: UserProfile, member: Member, date = todayISO()): Promise<void> {
   const id = `${member.id}_${date}`;
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    const record: AttendanceRecord = {
+      id,
+      memberId: member.id,
+      memberCode: member.memberCode,
+      memberName: member.fullName,
+      memberUserUid: member.userUid ?? '',
+      trainerId: member.trainerId ?? '',
+      trainerUid: member.trainerUid ?? '',
+      date,
+      checkInTime: '',
+      checkOutTime: '',
+      method: actor.role === 'trainer' ? 'trainer' : 'admin',
+      status: 'absent',
+      recordedBy: actor.displayName || actor.email,
+    };
+    store.attendance = [record, ...store.attendance.filter((a) => a.id !== id)];
+    appendLocalAudit(store, actor, 'Marked absent', 'attendance', id, `${member.memberCode} on ${date}`);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await setDoc(doc(db, 'attendance', id), {
       id,
@@ -685,6 +959,46 @@ export async function recordPayment(
     updatedAt: serverTimestamp(),
   };
 
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    const localPayment: Payment = {
+      id,
+      receiptNumber,
+      memberId: input.member.id,
+      memberCode: input.member.memberCode,
+      memberName: input.member.fullName,
+      memberUserUid: input.member.userUid ?? '',
+      planId: input.planId ?? input.member.planId,
+      planName: String(payload.planName),
+      amount: Number(input.amount),
+      paymentDate: input.paymentDate,
+      method: input.method,
+      transactionRef: String(payload.transactionRef),
+      status: finalStatus,
+      verifiedBy: String(payload.verifiedBy),
+      notes: String(payload.notes),
+    };
+    store.payments = [localPayment, ...store.payments];
+    if (finalStatus === 'verified') {
+      store.notifications = [
+        {
+          id: makeId('ntf'),
+          title: `Payment verified · ${receiptNumber}`,
+          message: `${input.member.fullName} paid ${input.amount} for ${input.planName}.`,
+          type: 'payment_success',
+          targetRole: 'member',
+          targetMemberUid: input.member.userUid ?? '',
+          targetMemberId: input.member.id,
+          isRead: false,
+        },
+        ...store.notifications,
+      ];
+    }
+    appendLocalAudit(store, actor, `Recorded payment (${finalStatus})`, 'payments', id, `${receiptNumber} · ${input.member.memberCode} · ${input.amount}`);
+    writeLocalStore(store);
+    return localPayment;
+  }
+
   try {
     await setDoc(doc(db, 'payments', id), payload);
     if (finalStatus === 'verified') {
@@ -710,6 +1024,36 @@ export async function confirmPaymentStatus(
   payment: Payment,
   nextStatus: 'verified' | 'failed'
 ): Promise<void> {
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.payments = store.payments.map((p) =>
+      p.id === payment.id
+        ? {
+            ...p,
+            status: nextStatus,
+            verifiedBy: nextStatus === 'verified' ? sanitizeStr(actor.displayName || actor.email, FIELD_LIMITS.ID_MAX) : '',
+          }
+        : p
+    );
+    if (nextStatus === 'verified') {
+      store.notifications = [
+        {
+          id: makeId('ntf'),
+          title: `Payment confirmed · ${payment.receiptNumber}`,
+          message: `Your payment of ${payment.amount} for ${payment.planName} has been verified.`,
+          type: 'payment_success',
+          targetRole: 'member',
+          targetMemberUid: payment.memberUserUid ?? '',
+          targetMemberId: payment.memberId,
+          isRead: false,
+        },
+        ...store.notifications,
+      ];
+    }
+    appendLocalAudit(store, actor, `Payment ${nextStatus}`, 'payments', payment.id, `${payment.receiptNumber} · ${payment.memberCode}`);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await updateDoc(doc(db, 'payments', payment.id), {
       status: nextStatus,
@@ -742,6 +1086,24 @@ export async function createNotification(input: {
   targetMemberId?: string;
 }): Promise<void> {
   const id = makeId('ntf');
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.notifications = [
+      {
+        id,
+        title: sanitizeStr(input.title, FIELD_LIMITS.NOTIF_TITLE_MAX),
+        message: sanitizeStr(input.message, FIELD_LIMITS.NOTIF_MSG_MAX),
+        type: input.type,
+        targetRole: input.targetRole,
+        targetMemberUid: sanitizeStr(input.targetMemberUid ?? '', FIELD_LIMITS.ID_MAX),
+        targetMemberId: sanitizeStr(input.targetMemberId ?? '', FIELD_LIMITS.ID_MAX),
+        isRead: false,
+      },
+      ...store.notifications,
+    ];
+    writeLocalStore(store);
+    return;
+  }
   try {
     await setDoc(doc(db, 'notifications', id), {
       id,
@@ -761,6 +1123,12 @@ export async function createNotification(input: {
 }
 
 export async function markNotificationRead(notifId: string): Promise<void> {
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.notifications = store.notifications.map((n) => (n.id === notifId ? { ...n, isRead: true } : n));
+    writeLocalStore(store);
+    return;
+  }
   try {
     await updateDoc(doc(db, 'notifications', notifId), {
       isRead: true,
@@ -772,6 +1140,12 @@ export async function markNotificationRead(notifId: string): Promise<void> {
 }
 
 export async function deleteNotification(notifId: string): Promise<void> {
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.notifications = store.notifications.filter((n) => n.id !== notifId);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await deleteDoc(doc(db, 'notifications', notifId));
   } catch (error) {
@@ -781,6 +1155,24 @@ export async function deleteNotification(notifId: string): Promise<void> {
 
 // Gym Settings
 export async function saveGymSettings(actor: UserProfile, settings: Omit<GymSettings, 'id' | 'updatedAt'>): Promise<void> {
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.settings = {
+      id: 'main',
+      gymName: sanitizeStr(settings.gymName, 80),
+      tagline: sanitizeStr(settings.tagline, FIELD_LIMITS.TAGLINE_MAX),
+      phone: sanitizeStr(settings.phone, 32),
+      email: sanitizeStr(settings.email, FIELD_LIMITS.EMAIL_MAX),
+      address: sanitizeStr(settings.address, FIELD_LIMITS.ADDRESS_MAX),
+      currency: sanitizeStr(settings.currency, 8),
+      expiryWarningDays: Math.min(90, Math.max(1, Math.round(settings.expiryWarningDays))),
+      whatsappEnabled: settings.whatsappEnabled,
+      whatsappNumber: sanitizeStr(settings.whatsappNumber ?? '', 32),
+    };
+    appendLocalAudit(store, actor, 'Updated gym settings', 'settings', 'main', store.settings.gymName);
+    writeLocalStore(store);
+    return;
+  }
   try {
     await setDoc(doc(db, 'gym_settings', 'main'), {
       id: 'main',
