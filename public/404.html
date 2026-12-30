@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CYFO – Redirecting</title>
+    <script>
+      (function () {
+        var loc = window.location;
+        var seg = loc.pathname.split('/').filter(Boolean);
+        var base = seg.length > 0 && !seg[0].includes('.') ? '/' + seg[0] + '/' : '/';
+        loc.replace(base);
+      })();
+    </script>
+  </head>
+  <body style="background:#080C14;color:#F8FAFC;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0">
+    <p>Opening CYFO…</p>
+  </body>
+</html>
