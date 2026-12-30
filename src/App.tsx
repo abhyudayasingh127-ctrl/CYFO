@@ -5,8 +5,7 @@ import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
   authenticateMemberByIdPassword,
   fetchWorkspaceData,
-  hasLocalOwnerPassword,
-  setupLocalOwnerPassword,
+  registerMemberSelf,
   syncUserProfile,
   verifyLocalOwnerPassword,
 } from './lib/db';
@@ -47,7 +46,6 @@ function CyfoApp() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [isLocalMode, setIsLocalMode] = useState(true);
-  const [ownerPassConfigured, setOwnerPassConfigured] = useState(() => hasLocalOwnerPassword());
   const [rolePreview, setRolePreview] = useState<UserRole | null>(null);
   const [activePage, setActivePage] = useState<NavPage>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -92,7 +90,6 @@ function CyfoApp() {
   // Auth listener — supports Google Cloud session when active; otherwise requires Member or Owner login
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      setOwnerPassConfigured(hasLocalOwnerPassword());
       if (!fbUser) {
         // Keep active local Owner or Member session in React memory until sign-out
         setAuthReady(true);
@@ -157,6 +154,22 @@ function CyfoApp() {
     setUser(memberUser);
   };
 
+  const handleMemberRegister = async (input: {
+    fullName: string;
+    mobile: string;
+    memberCode: string;
+    password: string;
+    confirmPassword: string;
+  }) => {
+    setAuthError(null);
+    const { user: memberUser } = await registerMemberSelf(input);
+    setIsLocalMode(true);
+    setRolePreview(null);
+    setActivePage('dashboard');
+    setUser(memberUser);
+    showToast('Registration complete! You can now mark your attendance.');
+  };
+
   const handleOwnerPasswordSignIn = async (password: string) => {
     setAuthError(null);
     const ownerProfile = await verifyLocalOwnerPassword(password);
@@ -164,17 +177,6 @@ function CyfoApp() {
     setRolePreview(null);
     setActivePage('dashboard');
     setUser(ownerProfile);
-  };
-
-  const handleOwnerPasswordSetup = async (password: string) => {
-    setAuthError(null);
-    const ownerProfile = await setupLocalOwnerPassword(password);
-    setOwnerPassConfigured(true);
-    setIsLocalMode(true);
-    setRolePreview(null);
-    setActivePage('dashboard');
-    setUser(ownerProfile);
-    showToast('Owner password saved. Welcome to CYFO.');
   };
 
   const handleConnectCloud = async () => {
@@ -209,7 +211,6 @@ function CyfoApp() {
     setPlans([]);
     setNotifications([]);
     setAuditLogs([]);
-    setOwnerPassConfigured(hasLocalOwnerPassword());
   };
 
   const handleSeed = async () => {
@@ -255,11 +256,9 @@ function CyfoApp() {
   if (!user) {
     return (
       <LoginScreen
-        hasOwnerPassword={ownerPassConfigured}
         onMemberSignIn={handleMemberSignIn}
+        onMemberRegister={handleMemberRegister}
         onOwnerPasswordSignIn={handleOwnerPasswordSignIn}
-        onOwnerPasswordSetup={handleOwnerPasswordSetup}
-        onGoogleSignIn={handleConnectCloud}
         error={authError}
       />
     );
@@ -297,41 +296,45 @@ function CyfoApp() {
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="relative max-w-md w-full hidden sm:block">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={globalQuery}
-                onChange={(e) => {
-                  setGlobalQuery(e.target.value);
-                  if (e.target.value && activePage === 'dashboard' && effectiveRole !== 'member') {
-                    setActivePage('members');
-                  }
-                }}
-                placeholder="Search members, IDs, or contacts"
-                className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
-              />
-            </div>
+            {user.role !== 'member' && (
+              <div className="relative max-w-md w-full hidden sm:block">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={globalQuery}
+                  onChange={(e) => {
+                    setGlobalQuery(e.target.value);
+                    if (e.target.value && activePage === 'dashboard' && effectiveRole !== 'member') {
+                      setActivePage('members');
+                    }
+                  }}
+                  placeholder="Search members, IDs, or contacts"
+                  className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
             <span className="hidden md:inline text-xs font-medium text-slate-500 capitalize">
-              {effectiveRole} view
+              {user.role === 'member' ? 'Member attendance' : `${effectiveRole} view`}
             </span>
             <PWAInstallButton variant="header" />
-            <button
-              type="button"
-              onClick={() => setActivePage('notifications')}
-              aria-label="Notifications"
-              className="relative p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            >
-              <Bell className="w-4 h-4" />
-              {unreadCount > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-blue-600 text-[10px] font-mono text-white flex items-center justify-center tabular-nums">
-                  {unreadCount}
-                </span>
-              )}
-            </button>
+            {user.role !== 'member' && (
+              <button
+                type="button"
+                onClick={() => setActivePage('notifications')}
+                aria-label="Notifications"
+                className="relative p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-blue-600 text-[10px] font-mono text-white flex items-center justify-center tabular-nums">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
         </header>
 
@@ -348,147 +351,159 @@ function CyfoApp() {
             </div>
           ) : (
             <>
-              {activePage === 'dashboard' && effectiveRole === 'admin' && (
-                <AdminDashboard
-                  members={members}
-                  memberships={memberships}
-                  attendance={attendance}
-                  payments={payments}
-                  settings={settings}
-                  seeded={seeded}
-                  seeding={seeding}
-                  onSeed={handleSeed}
-                  onNavigate={setActivePage}
-                  dark={dark}
-                />
-              )}
-
-              {activePage === 'dashboard' && effectiveRole === 'trainer' && (
-                <AttendanceView
-                  user={user}
-                  effectiveRole="trainer"
-                  members={members}
-                  attendance={attendance}
-                  onRefresh={refreshData}
-                  onToast={showToast}
-                />
-              )}
-
-              {activePage === 'dashboard' && effectiveRole === 'member' && (
+              {user.role === 'member' ? (
                 <MemberDashboard
                   user={user}
                   member={previewMember}
                   trainer={previewTrainer}
                   attendance={previewMember ? attendance.filter((a) => a.memberId === previewMember.id) : attendance}
-                  payments={previewMember ? payments.filter((p) => p.memberId === previewMember.id) : payments}
-                  notifications={notifications}
+                  payments={[]}
+                  notifications={[]}
                   settings={settings}
                   onRefresh={refreshData}
                   onToast={showToast}
                 />
-              )}
+              ) : (
+                <>
+                  {activePage === 'dashboard' && effectiveRole === 'admin' && (
+                    <AdminDashboard
+                      members={members}
+                      memberships={memberships}
+                      attendance={attendance}
+                      payments={payments}
+                      settings={settings}
+                      seeded={seeded}
+                      seeding={seeding}
+                      onSeed={handleSeed}
+                      onNavigate={setActivePage}
+                      dark={dark}
+                    />
+                  )}
 
-              {activePage === 'members' && effectiveRole !== 'member' && (
-                <MembersView
-                  user={user}
-                  isAdmin={isAdminEffective}
-                  members={members}
-                  plans={plans}
-                  trainers={trainers}
-                  attendance={attendance}
-                  warningDays={settings?.expiryWarningDays ?? 7}
-                  globalQuery={globalQuery}
-                  onRefresh={refreshData}
-                  onToast={showToast}
-                />
-              )}
+                  {activePage === 'dashboard' && effectiveRole === 'trainer' && (
+                    <AttendanceView
+                      user={user}
+                      effectiveRole="trainer"
+                      members={members}
+                      attendance={attendance}
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
 
-              {activePage === 'attendance' && (
-                <AttendanceView
-                  user={user}
-                  effectiveRole={effectiveRole}
-                  members={effectiveRole === 'member' && previewMember ? [previewMember] : members}
-                  attendance={
-                    effectiveRole === 'member' && previewMember
-                      ? attendance.filter((a) => a.memberId === previewMember.id)
-                      : attendance
-                  }
-                  onRefresh={refreshData}
-                  onToast={showToast}
-                />
-              )}
+                  {activePage === 'dashboard' && effectiveRole === 'member' && (
+                    <MemberDashboard
+                      user={user}
+                      member={previewMember}
+                      trainer={previewTrainer}
+                      attendance={previewMember ? attendance.filter((a) => a.memberId === previewMember.id) : attendance}
+                      payments={previewMember ? payments.filter((p) => p.memberId === previewMember.id) : payments}
+                      notifications={notifications}
+                      settings={settings}
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
 
-              {activePage === 'payments' && (
-                <PaymentsView
-                  user={user}
-                  isAdmin={isAdminEffective}
-                  members={effectiveRole === 'member' && previewMember ? [previewMember] : members}
-                  plans={plans}
-                  payments={
-                    effectiveRole === 'member' && previewMember
-                      ? payments.filter((p) => p.memberId === previewMember.id)
-                      : payments
-                  }
-                  settings={settings}
-                  onRefresh={refreshData}
-                  onToast={showToast}
-                />
-              )}
+                  {activePage === 'members' && effectiveRole !== 'member' && (
+                    <MembersView
+                      user={user}
+                      isAdmin={isAdminEffective}
+                      members={members}
+                      plans={plans}
+                      trainers={trainers}
+                      attendance={attendance}
+                      warningDays={settings?.expiryWarningDays ?? 7}
+                      globalQuery={globalQuery}
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
 
-              {activePage === 'memberships' && (
-                <MembershipsView
-                  user={user}
-                  isAdmin={isAdminEffective}
-                  plans={plans}
-                  members={members}
-                  settings={settings}
-                  onRefresh={refreshData}
-                  onToast={showToast}
-                />
-              )}
+                  {activePage === 'attendance' && (
+                    <AttendanceView
+                      user={user}
+                      effectiveRole={effectiveRole}
+                      members={effectiveRole === 'member' && previewMember ? [previewMember] : members}
+                      attendance={
+                        effectiveRole === 'member' && previewMember
+                          ? attendance.filter((a) => a.memberId === previewMember.id)
+                          : attendance
+                      }
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
 
-              {activePage === 'trainers' && (
-                <TrainersView
-                  user={user}
-                  isAdmin={isAdminEffective}
-                  trainers={trainers}
-                  members={members}
-                  onRefresh={refreshData}
-                  onToast={showToast}
-                />
-              )}
+                  {activePage === 'payments' && isAdminEffective && (
+                    <PaymentsView
+                      user={user}
+                      isAdmin={isAdminEffective}
+                      members={members}
+                      plans={plans}
+                      payments={payments}
+                      settings={settings}
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
 
-              {activePage === 'notifications' && (
-                <NotificationsView
-                  isAdmin={isAdminEffective}
-                  notifications={notifications}
-                  members={members}
-                  onRefresh={refreshData}
-                  onToast={showToast}
-                />
-              )}
+                  {activePage === 'memberships' && isAdminEffective && (
+                    <MembershipsView
+                      user={user}
+                      isAdmin={isAdminEffective}
+                      plans={plans}
+                      members={members}
+                      settings={settings}
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
 
-              {activePage === 'reports' && isAdminEffective && (
-                <ReportsView
-                  members={members}
-                  attendance={attendance}
-                  payments={payments}
-                  settings={settings}
-                  onToast={showToast}
-                />
-              )}
+                  {activePage === 'trainers' && isAdminEffective && (
+                    <TrainersView
+                      user={user}
+                      isAdmin={isAdminEffective}
+                      trainers={trainers}
+                      members={members}
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
 
-              {activePage === 'settings' && (
-                <SettingsView
-                  user={user}
-                  isAdmin={isAdminEffective}
-                  isLocalMode={isLocalMode}
-                  settings={settings}
-                  auditLogs={auditLogs}
-                  backupData={{ members, trainers, plans, payments }}
-                  onRefresh={refreshData}
-                  onToast={showToast}
-                />
+                  {activePage === 'notifications' && (
+                    <NotificationsView
+                      isAdmin={isAdminEffective}
+                      notifications={notifications}
+                      members={members}
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
+
+                  {activePage === 'reports' && isAdminEffective && (
+                    <ReportsView
+                      members={members}
+                      attendance={attendance}
+                      payments={payments}
+                      settings={settings}
+                      onToast={showToast}
+                    />
+                  )}
+
+                  {activePage === 'settings' && (
+                    <SettingsView
+                      user={user}
+                      isAdmin={isAdminEffective}
+                      isLocalMode={isLocalMode}
+                      settings={settings}
+                      auditLogs={auditLogs}
+                      backupData={{ members, trainers, plans, payments }}
+                      onRefresh={refreshData}
+                      onToast={showToast}
+                    />
+                  )}
+                </>
               )}
             </>
           )}

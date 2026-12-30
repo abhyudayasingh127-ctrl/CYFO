@@ -125,6 +125,7 @@ export interface OwnerCredentials {
   passwordSalt: string;
   passwordHash: string;
   updatedAt: string;
+  isCustom?: boolean;
 }
 
 export interface MemberMedical {

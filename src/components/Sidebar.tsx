@@ -67,7 +67,10 @@ export function Sidebar({
   onConnectCloud,
   onSignOut,
 }: SidebarProps) {
-  const visibleItems = NAV_ITEMS.filter((item) => item.roles.includes(effectiveRole));
+  const visibleItems =
+    user.role === 'member'
+      ? [{ id: 'dashboard' as NavPage, label: 'Attendance', icon: QrCode, roles: ['member'] as UserRole[] }]
+      : NAV_ITEMS.filter((item) => item.roles.includes(effectiveRole));
 
   const renderNavContent = (isMobile = false) => (
     <div className="flex flex-col h-full">

@@ -1,11 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { QRCodeSVG } from 'qrcode.react';
-import { Camera, CameraOff, Search, LogIn, LogOut, UserX, Pencil, CheckCircle2 } from 'lucide-react';
-import { Modal } from '../components/Modal';
+import { Camera, CameraOff, Search, LogIn, LogOut, UserX, Pencil, Trash2, CheckCircle2 } from 'lucide-react';
+import { Modal, ConfirmDialog } from '../components/Modal';
 import type { AttendanceRecord, AttendanceStatus, Member, UserProfile, UserRole } from '../types/cyfo';
-import { correctAttendanceRecord, markMemberAbsent, recordCheckIn, recordCheckOut } from '../lib/db';
 import {
+  correctAttendanceRecord,
+  deleteAttendanceRecord,
+  markMemberAbsent,
+  recordCheckIn,
+  recordCheckOut,
+} from '../lib/db';
+import {
+  addDaysISO,
   buildMemberQrPayload,
   formatDateShort,
   getStatusMeta,
@@ -31,12 +38,14 @@ export function AttendanceView({
   onToast,
 }: AttendanceViewProps) {
   const [selectedDate, setSelectedDate] = useState(todayISO());
+  const [rangeMode, setRangeMode] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [search, setSearch] = useState('');
   const [qrInput, setQrInput] = useState('');
   const [scannerActive, setScannerActive] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [scanFeedback, setScanFeedback] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
-  const [correcting, setCorrecting] = useState<{ member: Member; existing?: AttendanceRecord } | null>(null);
+  const [correcting, setCorrecting] = useState<{ member: Member; existing?: AttendanceRecord; date: string } | null>(null);
+  const [deletingRec, setDeletingRec] = useState<AttendanceRecord | null>(null);
   const [corrStatus, setCorrStatus] = useState<AttendanceStatus>('present');
   const [corrIn, setCorrIn] = useState('06:30');
   const [corrOut, setCorrOut] = useState('');
@@ -63,6 +72,30 @@ export function AttendanceView({
     const todayPresent = attendance.filter((a) => a.date === selectedDate && a.status === 'present').length;
     return { present, absent, pct, todayPresent };
   }, [attendance, monthPrefix, selectedDate]);
+
+  const weekStart = addDaysISO(selectedDate, -6);
+
+  const rangeRecords = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return attendance
+      .filter((a) => {
+        if (rangeMode === 'weekly') return a.date >= weekStart && a.date <= selectedDate;
+        if (rangeMode === 'monthly') return a.date.startsWith(monthPrefix);
+        return a.date === selectedDate;
+      })
+      .filter((a) => {
+        if (!q) return true;
+        return a.memberName.toLowerCase().includes(q) || a.memberCode.toLowerCase().includes(q);
+      })
+      .sort((a, b) => b.date.localeCompare(a.date));
+  }, [attendance, rangeMode, weekStart, selectedDate, monthPrefix, search]);
+
+  const rangeSummary = useMemo(() => {
+    const present = rangeRecords.filter((r) => r.status === 'present').length;
+    const absent = rangeRecords.filter((r) => r.status === 'absent').length;
+    const uniqueMembers = new Set(rangeRecords.filter((r) => r.status === 'present').map((r) => r.memberId)).size;
+    return { present, absent, uniqueMembers };
+  }, [rangeRecords]);
 
   const filteredMembers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -206,8 +239,8 @@ export function AttendanceView({
     }
   };
 
-  const openCorrection = (m: Member, existing?: AttendanceRecord) => {
-    setCorrecting({ member: m, existing });
+  const openCorrection = (m: Member, existing?: AttendanceRecord, date = selectedDate) => {
+    setCorrecting({ member: m, existing, date });
     setCorrStatus(existing?.status ?? 'present');
     setCorrIn(existing?.checkInTime || '06:30');
     setCorrOut(existing?.checkOutTime || '');
@@ -219,7 +252,7 @@ export function AttendanceView({
     if (!correcting) return;
     setCorrSaving(true);
     try {
-      await correctAttendanceRecord(user, correcting.member, selectedDate, {
+      await correctAttendanceRecord(user, correcting.member, correcting.date, {
         status: corrStatus,
         checkInTime: corrIn,
         checkOutTime: corrOut,
@@ -232,6 +265,18 @@ export function AttendanceView({
       onToast(err instanceof Error ? err.message : 'Could not correct attendance.', 'error');
     } finally {
       setCorrSaving(false);
+    }
+  };
+
+  const handleDeleteAttendance = async () => {
+    if (!deletingRec) return;
+    try {
+      await deleteAttendanceRecord(user, deletingRec);
+      setDeletingRec(null);
+      await onRefresh();
+      onToast(`Deleted attendance entry for ${deletingRec.memberName} (${deletingRec.date}).`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not delete attendance entry.', 'error');
     }
   };
 
@@ -396,7 +441,23 @@ export function AttendanceView({
             {monthStats.todayPresent} present on {formatDateShort(selectedDate)} · {monthStats.pct}% monthly rate
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            {(['daily', 'weekly', 'monthly'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setRangeMode(mode)}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold capitalize transition-colors ${
+                  rangeMode === mode
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
           <input
             type="date"
             value={selectedDate}
@@ -474,120 +535,230 @@ export function AttendanceView({
         />
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
-        {filteredMembers.length === 0 ? (
-          <p className="p-10 text-center text-sm text-slate-500">No members available for attendance.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
-                <tr>
-                  <th className="text-left px-5 py-3">Member</th>
-                  <th className="text-left px-4 py-3">Membership</th>
-                  <th className="text-left px-4 py-3">Times</th>
-                  <th className="text-left px-4 py-3">Status</th>
-                  <th className="text-right px-5 py-3">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {filteredMembers.map((m) => {
-                  const rec = todayRecordsByMember.get(m.id);
-                  const memSt = getStatusMeta(m.status);
-                  const busy = busyId === m.id;
-                  return (
-                    <tr key={m.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-5 py-3">
-                        <p className="font-medium text-slate-900 dark:text-white">{m.fullName}</p>
-                        <p className="text-xs font-mono text-slate-500">{m.memberCode}</p>
-                      </td>
-                      <td className="px-4 py-3">
-                        <p className="text-xs text-slate-700 dark:text-slate-300">{m.planName}</p>
-                        <p className={`text-xs font-medium ${memSt.colorClass}`}>{memSt.label}</p>
-                      </td>
-                      <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300">
-                        {rec ? `${rec.checkInTime || '—'} → ${rec.checkOutTime || 'In'}` : '—'}
-                      </td>
-                      <td className="px-4 py-3">
-                        {rec ? (
-                          <div className="space-y-0.5">
+      {rangeMode === 'daily' ? (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
+          {filteredMembers.length === 0 ? (
+            <p className="p-10 text-center text-sm text-slate-500">No members available for attendance.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                  <tr>
+                    <th className="text-left px-5 py-3">Member</th>
+                    <th className="text-left px-4 py-3">Membership</th>
+                    <th className="text-left px-4 py-3">Times</th>
+                    <th className="text-left px-4 py-3">Status</th>
+                    <th className="text-right px-5 py-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {filteredMembers.map((m) => {
+                    const rec = todayRecordsByMember.get(m.id);
+                    const memSt = getStatusMeta(m.blocked ? 'blocked' : m.status);
+                    const busy = busyId === m.id;
+                    return (
+                      <tr key={m.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="px-5 py-3">
+                          <p className="font-medium text-slate-900 dark:text-white">{m.fullName}</p>
+                          <p className="text-xs font-mono text-slate-500">{m.memberCode}</p>
+                        </td>
+                        <td className="px-4 py-3">
+                          <p className="text-xs text-slate-700 dark:text-slate-300">{m.planName}</p>
+                          <p className={`text-xs font-medium ${memSt.colorClass}`}>{memSt.label}</p>
+                        </td>
+                        <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300">
+                          {rec ? `${rec.checkInTime || '—'} → ${rec.checkOutTime || 'In'}` : '—'}
+                        </td>
+                        <td className="px-4 py-3">
+                          {rec ? (
+                            <div className="space-y-0.5">
+                              <span className={`text-xs font-semibold ${getStatusMeta(rec.status).colorClass}`}>
+                                {getStatusMeta(rec.status).label} · {rec.method.toUpperCase()}
+                              </span>
+                              {rec.corrected && (
+                                <p className="text-[11px] text-amber-600 dark:text-amber-400" title={rec.correctedNote || 'Corrected by owner'}>
+                                  Corrected{rec.correctedNote ? `: ${rec.correctedNote}` : ''}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-slate-400">Not marked</span>
+                          )}
+                        </td>
+                        <td className="px-5 py-3 text-right">
+                          <div className="inline-flex items-center gap-2">
+                            {!rec && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy || Boolean(m.blocked) || m.status === 'expired' || m.status === 'inactive'}
+                                  onClick={() => void handleManualCheckIn(m)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap"
+                                >
+                                  <LogIn className="w-3.5 h-3.5" />
+                                  Check in
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleAbsent(m)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                                >
+                                  <UserX className="w-3.5 h-3.5" />
+                                  Absent
+                                </button>
+                              </>
+                            )}
+                            {rec && rec.status === 'present' && !rec.checkOutTime && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleCheckOut(rec)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-cyan-500/40 text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/10 text-xs font-medium whitespace-nowrap"
+                              >
+                                <LogOut className="w-3.5 h-3.5" />
+                                Check out
+                              </button>
+                            )}
+                            {rec && rec.status === 'present' && rec.checkOutTime && (
+                              <span className="text-xs text-slate-400">Complete</span>
+                            )}
+                            {isOwner && (
+                              <button
+                                type="button"
+                                onClick={() => openCorrection(m, rec, selectedDate)}
+                                title="Owner: correct attendance record"
+                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            {isOwner && rec && (
+                              <button
+                                type="button"
+                                onClick={() => setDeletingRec(rec)}
+                                title="Owner: delete attendance entry"
+                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="grid grid-cols-3 gap-4">
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-4">
+              <p className="text-xs text-slate-500">
+                {rangeMode === 'weekly' ? `Present (${formatDateShort(weekStart)} – ${formatDateShort(selectedDate)})` : `Present (${monthPrefix})`}
+              </p>
+              <p className="font-display text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
+                {rangeSummary.present}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-4">
+              <p className="text-xs text-slate-500">Unique members</p>
+              <p className="font-display text-2xl font-bold tabular-nums text-cyan-600 dark:text-cyan-400 mt-1">
+                {rangeSummary.uniqueMembers}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] p-4">
+              <p className="text-xs text-slate-500">Absent entries</p>
+              <p className="font-display text-2xl font-bold tabular-nums text-rose-600 dark:text-rose-400 mt-1">
+                {rangeSummary.absent}
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F172A] overflow-hidden">
+            {rangeRecords.length === 0 ? (
+              <p className="p-10 text-center text-sm text-slate-500">
+                No attendance entries found for this {rangeMode === 'weekly' ? 'week' : 'month'}.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                    <tr>
+                      <th className="text-left px-5 py-3">Date</th>
+                      <th className="text-left px-4 py-3">Member</th>
+                      <th className="text-left px-4 py-3">Time</th>
+                      <th className="text-left px-4 py-3">Status</th>
+                      <th className="text-right px-5 py-3">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    {rangeRecords.map((rec) => {
+                      const mem = members.find((m) => m.id === rec.memberId);
+                      return (
+                        <tr key={rec.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="px-5 py-3 font-mono text-xs tabular-nums">{formatDateShort(rec.date)}</td>
+                          <td className="px-4 py-3">
+                            <p className="font-medium text-slate-900 dark:text-white">{rec.memberName}</p>
+                            <p className="text-xs font-mono text-slate-500">{rec.memberCode}</p>
+                          </td>
+                          <td className="px-4 py-3 font-mono text-xs tabular-nums">
+                            {rec.checkInTime || '—'}{rec.checkOutTime ? ` → ${rec.checkOutTime}` : ''}
+                          </td>
+                          <td className="px-4 py-3">
                             <span className={`text-xs font-semibold ${getStatusMeta(rec.status).colorClass}`}>
                               {getStatusMeta(rec.status).label} · {rec.method.toUpperCase()}
                             </span>
                             {rec.corrected && (
-                              <p className="text-[11px] text-amber-600 dark:text-amber-400" title={rec.correctedNote || 'Corrected by owner'}>
+                              <p className="text-[11px] text-amber-600 dark:text-amber-400">
                                 Corrected{rec.correctedNote ? `: ${rec.correctedNote}` : ''}
                               </p>
                             )}
-                          </div>
-                        ) : (
-                          <span className="text-xs text-slate-400">Not marked</span>
-                        )}
-                      </td>
-                      <td className="px-5 py-3 text-right">
-                        <div className="inline-flex items-center gap-2">
-                          {!rec && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={busy || Boolean(m.blocked) || m.status === 'expired' || m.status === 'inactive'}
-                                onClick={() => void handleManualCheckIn(m)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap"
-                              >
-                                <LogIn className="w-3.5 h-3.5" />
-                                Check in
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void handleAbsent(m)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                              >
-                                <UserX className="w-3.5 h-3.5" />
-                                Absent
-                              </button>
-                            </>
-                          )}
-                          {rec && rec.status === 'present' && !rec.checkOutTime && (
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleCheckOut(rec)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-cyan-500/40 text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/10 text-xs font-medium whitespace-nowrap"
-                            >
-                              <LogOut className="w-3.5 h-3.5" />
-                              Check out
-                            </button>
-                          )}
-                          {rec && rec.status === 'present' && rec.checkOutTime && (
-                            <span className="text-xs text-slate-400">Complete</span>
-                          )}
-                          {isOwner && (
-                            <button
-                              type="button"
-                              onClick={() => openCorrection(m, rec)}
-                              title="Owner: correct attendance record"
-                              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                          </td>
+                          <td className="px-5 py-3 text-right">
+                            {isOwner && (
+                              <div className="inline-flex items-center gap-1.5">
+                                {mem && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openCorrection(mem, rec, rec.date)}
+                                    title="Owner: edit attendance entry"
+                                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setDeletingRec(rec)}
+                                  title="Owner: delete attendance entry"
+                                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Owner Attendance Correction Modal */}
       <Modal
         open={Boolean(correcting)}
         onClose={() => setCorrecting(null)}
         title={correcting ? `Correct attendance · ${correcting.member.memberCode}` : 'Correct attendance'}
-        subtitle={correcting ? `${correcting.member.fullName} · ${formatDateShort(selectedDate)}` : undefined}
+        subtitle={correcting ? `${correcting.member.fullName} · ${formatDateShort(correcting.date)}` : undefined}
         maxWidthClass="max-w-md"
       >
         {correcting && (
@@ -654,6 +825,15 @@ export function AttendanceView({
           </form>
         )}
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(deletingRec)}
+        title="Delete attendance entry"
+        message={`Delete attendance for ${deletingRec?.memberName} (${deletingRec?.memberCode}) on ${deletingRec?.date}? This action cannot be undone.`}
+        confirmLabel="Delete entry"
+        onConfirm={() => void handleDeleteAttendance()}
+        onCancel={() => setDeletingRec(null)}
+      />
     </div>
   );
 }

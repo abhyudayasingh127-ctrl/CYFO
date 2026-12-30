@@ -275,9 +275,14 @@ export async function fetchWorkspaceData(user: UserProfile, effectiveRole: UserR
   }
 }
 
-// Owner Local Password Auth (PBKDF2-SHA256 hashed; never stored plaintext)
+// Pre-computed salted PBKDF2-SHA256 (100,000 iterations) default Owner credential
+const DEFAULT_OWNER_CREDENTIAL = {
+  passwordSalt: '3cdc221c57a38a3fe67ab62bbf683a59',
+  passwordHash: '10192b7bd20d29c6619573319e9fb3ae05f771eca1ba0740c834c03f49950bdc',
+} as const;
+
 export function hasLocalOwnerPassword(): boolean {
-  return Boolean(readLocalStore().ownerAuth?.passwordHash);
+  return true;
 }
 
 export async function setupLocalOwnerPassword(password: string): Promise<UserProfile> {
@@ -286,7 +291,7 @@ export async function setupLocalOwnerPassword(password: string): Promise<UserPro
     throw new Error(`Password must be ${FIELD_LIMITS.PASSWORD_MIN}–${FIELD_LIMITS.PASSWORD_MAX} characters.`);
   }
   const store = readLocalStore();
-  if (store.ownerAuth?.passwordHash) {
+  if (store.ownerAuth?.isCustom && store.ownerAuth.passwordHash) {
     throw new Error('Owner password is already configured. Please sign in.');
   }
   const { salt, hash } = await hashPassword(trimmed);
@@ -294,21 +299,26 @@ export async function setupLocalOwnerPassword(password: string): Promise<UserPro
     passwordSalt: salt,
     passwordHash: hash,
     updatedAt: new Date().toISOString(),
+    isCustom: true,
   };
-  appendLocalAudit(store, store.profile, 'Set owner password', 'settings', 'owner', 'Initial owner password configured.');
+  appendLocalAudit(store, store.profile, 'Set owner password', 'settings', 'owner', 'Owner password updated.');
   writeLocalStore(store);
   return store.profile;
 }
 
 export async function verifyLocalOwnerPassword(password: string): Promise<UserProfile> {
-  const store = readLocalStore();
-  const ownerAuth = store.ownerAuth;
-  if (!ownerAuth?.passwordHash || !ownerAuth.passwordSalt) {
-    throw new Error('Owner password not set yet. Create one first.');
+  const raw = password;
+  if (!raw) {
+    throw new Error('Enter the owner password.');
   }
-  const ok = await verifyPassword(password.trim(), ownerAuth.passwordSalt, ownerAuth.passwordHash);
+  const store = readLocalStore();
+  const activeCred =
+    store.ownerAuth?.isCustom && store.ownerAuth.passwordHash && store.ownerAuth.passwordSalt
+      ? store.ownerAuth
+      : DEFAULT_OWNER_CREDENTIAL;
+  const ok = await verifyPassword(raw, activeCred.passwordSalt, activeCred.passwordHash);
   if (!ok) {
-    throw new Error('Incorrect owner password.');
+    throw new Error('Incorrect owner password. Access denied.');
   }
   return store.profile;
 }
@@ -324,27 +334,177 @@ export async function changeLocalOwnerPassword(
     throw new Error(`New password must be ${FIELD_LIMITS.PASSWORD_MIN}–${FIELD_LIMITS.PASSWORD_MAX} characters.`);
   }
   const store = readLocalStore();
-  if (store.ownerAuth?.passwordHash) {
-    const ok = await verifyPassword(currentPassword.trim(), store.ownerAuth.passwordSalt, store.ownerAuth.passwordHash);
-    if (!ok) throw new Error('Current owner password is incorrect.');
-  }
+  const activeCred =
+    store.ownerAuth?.isCustom && store.ownerAuth.passwordHash && store.ownerAuth.passwordSalt
+      ? store.ownerAuth
+      : DEFAULT_OWNER_CREDENTIAL;
+  const ok = await verifyPassword(currentPassword, activeCred.passwordSalt, activeCred.passwordHash);
+  if (!ok) throw new Error('Current owner password is incorrect.');
   const { salt, hash } = await hashPassword(trimmedNext);
   store.ownerAuth = {
     passwordSalt: salt,
     passwordHash: hash,
     updatedAt: new Date().toISOString(),
+    isCustom: true,
   };
   appendLocalAudit(store, actor, 'Changed owner password', 'settings', 'owner', 'Owner login password updated.');
   writeLocalStore(store);
 }
 
-// Member Login using Owner-provided Member ID & Password
+// Generate clean lowercase Member ID suggestion based on member name (e.g. "Rahul Kumar" -> "rahulkumar")
+export function suggestMemberIdFromName(fullName: string, existingCodes?: string[]): string {
+  const baseRaw = fullName
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+    .slice(0, 24);
+  const base = baseRaw.length >= 3 ? baseRaw : baseRaw ? `${baseRaw}gym` : 'member';
+  const taken = new Set(
+    (existingCodes ?? readLocalStore().members.map((m) => m.memberCode)).map((c) => c.toUpperCase())
+  );
+  if (!taken.has(base.toUpperCase())) return base;
+  for (let i = 1; i <= 999; i++) {
+    const candidate = `${base.slice(0, 28)}${i}`;
+    if (!taken.has(candidate.toUpperCase())) return candidate;
+  }
+  return `${base.slice(0, 22)}${Date.now().toString().slice(-4)}`;
+}
+
+export function checkMemberIdAvailability(memberCodeInput: string): {
+  valid: boolean;
+  available: boolean;
+  normalized: string;
+  suggestion: string;
+} {
+  const clean = memberCodeInput.trim().replace(/\s+/g, '');
+  const upper = clean.toUpperCase();
+  const valid = upper.length >= 3 && upper.length <= 32 && CODE_PATTERN.test(upper);
+  const existingCodes = readLocalStore().members.map((m) => m.memberCode);
+  const taken = existingCodes.some((c) => c.toUpperCase() === upper);
+  return {
+    valid,
+    available: valid && !taken,
+    normalized: clean.toLowerCase(),
+    suggestion: taken ? suggestMemberIdFromName(clean, existingCodes) : clean.toLowerCase(),
+  };
+}
+
+// Member Self-Registration (always assigns member role, never admin; hashes password with PBKDF2-SHA256)
+export async function registerMemberSelf(input: {
+  fullName: string;
+  mobile: string;
+  memberCode: string;
+  password: string;
+  confirmPassword: string;
+}): Promise<{ user: UserProfile; member: Member }> {
+  const fullName = sanitizeStr(input.fullName, FIELD_LIMITS.NAME_MAX);
+  const mobile = sanitizeStr(input.mobile, FIELD_LIMITS.PHONE_MAX);
+  const cleanId = input.memberCode.trim().replace(/\s+/g, '');
+  const memberCodeUpper = cleanId.toUpperCase();
+  const password = input.password;
+  const confirmPassword = input.confirmPassword;
+
+  if (fullName.length < 2) {
+    throw new Error('Please enter your full name.');
+  }
+  const digitCount = mobile.replace(/\D/g, '').length;
+  if (digitCount < 6) {
+    throw new Error('Please enter a valid mobile number.');
+  }
+  if (memberCodeUpper.length < 3 || memberCodeUpper.length > 32 || !CODE_PATTERN.test(memberCodeUpper)) {
+    throw new Error('Member ID must be 3–32 characters using letters, numbers, "-" or "_".');
+  }
+  if (password.length < FIELD_LIMITS.PASSWORD_MIN || password.length > FIELD_LIMITS.PASSWORD_MAX) {
+    throw new Error(`Password must be ${FIELD_LIMITS.PASSWORD_MIN}–${FIELD_LIMITS.PASSWORD_MAX} characters.`);
+  }
+  if (password !== confirmPassword) {
+    throw new Error('Passwords do not match.');
+  }
+
+  const store = readLocalStore();
+  const duplicate = store.members.find((m) => m.memberCode.toUpperCase() === memberCodeUpper);
+  if (duplicate) {
+    const suggestion = suggestMemberIdFromName(cleanId, store.members.map((m) => m.memberCode));
+    throw new Error(`Member ID "${cleanId}" is already taken. Try "${suggestion}" instead.`);
+  }
+
+  const { salt, hash } = await hashPassword(password);
+  const id = makeId('mem');
+  const today = todayISO();
+  const nowIso = new Date().toISOString();
+  const defaultPlan = store.plans.find((p) => p.isActive) ?? store.plans[0];
+  const durationDays = defaultPlan?.durationDays ?? 30;
+  const expiryDate = addDaysISO(today, durationDays);
+
+  const member: Member = {
+    id,
+    memberCode: memberCodeUpper,
+    userUid: '',
+    fullName,
+    photoUrl: '',
+    mobile,
+    email: `${cleanId.toLowerCase()}@member.cyfo.local`,
+    dob: '',
+    address: '',
+    emergencyContact: '',
+    joiningDate: today,
+    planId: defaultPlan?.id ?? 'general',
+    planName: defaultPlan?.name ?? 'General Membership',
+    startDate: today,
+    expiryDate,
+    status: 'active',
+    trainerId: '',
+    trainerUid: '',
+    trainerName: '',
+    fitnessGoals: '',
+    qrToken: makeQrToken(),
+    blocked: false,
+    hasPassword: true,
+    passwordUpdatedAt: nowIso,
+  };
+
+  store.members = [member, ...store.members];
+  store.credentials[id] = {
+    memberId: id,
+    passwordSalt: salt,
+    passwordHash: hash,
+    updatedAt: nowIso,
+  };
+  store.notifications = [
+    {
+      id: makeId('ntf'),
+      title: sanitizeStr(`New member registered: ${fullName}`, FIELD_LIMITS.NOTIF_TITLE_MAX),
+      message: sanitizeStr(`Self-registered with Member ID ${cleanId.toLowerCase()} (${mobile}).`, FIELD_LIMITS.NOTIF_MSG_MAX),
+      type: 'new_member',
+      targetRole: 'admin',
+      targetMemberUid: '',
+      targetMemberId: id,
+      isRead: false,
+    },
+    ...store.notifications,
+  ];
+
+  const userProfile: UserProfile = {
+    uid: `mem_auth_${id}`,
+    email: member.email,
+    displayName: member.fullName,
+    photoUrl: '',
+    role: 'member',
+    memberId: id,
+    status: 'active',
+  };
+
+  appendLocalAudit(store, userProfile, 'Self-registered member', 'members', id, `${fullName} (${cleanId.toLowerCase()})`);
+  writeLocalStore(store);
+  return { user: userProfile, member };
+}
+
+// Member Login using Member ID & Password (case-insensitive Member ID match)
 export async function authenticateMemberByIdPassword(
   memberCodeInput: string,
   passwordInput: string
 ): Promise<{ user: UserProfile; member: Member }> {
   const code = memberCodeInput.trim().toUpperCase();
-  const password = passwordInput.trim();
+  const password = passwordInput;
   if (!code || !password) {
     throw new Error('Enter both Member ID and password.');
   }
@@ -862,6 +1022,7 @@ export async function markTrainerAttendance(actor: UserProfile, trainer: Trainer
 }
 
 export async function deleteTrainer(actor: UserProfile, trainer: Trainer): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can delete trainers.');
   if (!isCloudSession()) {
     const store = readLocalStore();
     store.trainers = store.trainers.filter((t) => t.id !== trainer.id);
@@ -890,6 +1051,7 @@ export async function savePlan(
     isActive: boolean;
   }
 ): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can manage membership plans.');
   const isEdit = Boolean(input.existing);
   const id = input.existing?.id ?? makeId('plan');
   const payload: Record<string, unknown> = {
@@ -934,6 +1096,7 @@ export async function savePlan(
 }
 
 export async function deletePlan(actor: UserProfile, plan: MembershipPlan): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can delete membership plans.');
   if (!isCloudSession()) {
     const store = readLocalStore();
     store.plans = store.plans.filter((p) => p.id !== plan.id);
@@ -957,6 +1120,7 @@ export async function renewMemberPlan(
   startDate: string,
   warningDays = 7
 ): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can renew memberships.');
   const endDate = addDaysISO(startDate, plan.durationDays);
   const status = computeMembershipStatus(endDate, warningDays, false);
   const msId = makeId('ms');
@@ -1268,6 +1432,36 @@ export async function correctAttendanceRecord(
   }
 }
 
+// Owner-only attendance entry deletion
+export async function deleteAttendanceRecord(
+  actor: UserProfile,
+  record: AttendanceRecord
+): Promise<void> {
+  if (actor.role !== 'admin') {
+    throw new Error('Only the gym owner can delete attendance records.');
+  }
+  if (!isCloudSession()) {
+    const store = readLocalStore();
+    store.attendance = store.attendance.filter((a) => a.id !== record.id);
+    appendLocalAudit(
+      store,
+      actor,
+      'Deleted attendance',
+      'attendance',
+      record.id,
+      `${record.memberCode} (${record.date})`
+    );
+    writeLocalStore(store);
+    return;
+  }
+  try {
+    await deleteDoc(doc(db, 'attendance', record.id));
+    await logAudit(actor, 'Deleted attendance', 'attendance', record.id, `${record.memberCode} (${record.date})`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `attendance/${record.id}`);
+  }
+}
+
 // Payments (only Admin can mark verified)
 export async function recordPayment(
   actor: UserProfile,
@@ -1371,6 +1565,7 @@ export async function confirmPaymentStatus(
   payment: Payment,
   nextStatus: 'verified' | 'failed'
 ): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can verify or reject payments.');
   if (!isCloudSession()) {
     const store = readLocalStore();
     store.payments = store.payments.map((p) =>
@@ -1502,6 +1697,7 @@ export async function deleteNotification(notifId: string): Promise<void> {
 
 // Gym Settings
 export async function saveGymSettings(actor: UserProfile, settings: Omit<GymSettings, 'id' | 'updatedAt'>): Promise<void> {
+  if (actor.role !== 'admin') throw new Error('Only the gym owner can update gym settings.');
   if (!isCloudSession()) {
     const store = readLocalStore();
     store.settings = {

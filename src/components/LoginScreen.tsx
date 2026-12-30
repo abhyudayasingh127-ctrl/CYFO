@@ -1,38 +1,75 @@
 import { useState } from 'react';
-import { ArrowRight, ShieldCheck, QrCode, BarChart3, Eye, EyeOff, KeyRound, UserCheck, Cloud } from 'lucide-react';
+import {
+  ArrowRight,
+  ShieldCheck,
+  QrCode,
+  BarChart3,
+  Eye,
+  EyeOff,
+  KeyRound,
+  UserCheck,
+  UserPlus,
+  CheckCircle2,
+  AlertCircle,
+} from 'lucide-react';
 import { CyfoLogo } from './CyfoLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 import { CYFO_IMAGES } from '../lib/utils';
+import { checkMemberIdAvailability, suggestMemberIdFromName } from '../lib/db';
 
 interface LoginScreenProps {
-  hasOwnerPassword: boolean;
   onMemberSignIn: (memberCode: string, password: string) => Promise<void>;
+  onMemberRegister: (input: {
+    fullName: string;
+    mobile: string;
+    memberCode: string;
+    password: string;
+    confirmPassword: string;
+  }) => Promise<void>;
   onOwnerPasswordSignIn: (password: string) => Promise<void>;
-  onOwnerPasswordSetup: (password: string) => Promise<void>;
-  onGoogleSignIn: () => Promise<void>;
   error?: string | null;
 }
 
 export function LoginScreen({
-  hasOwnerPassword,
   onMemberSignIn,
+  onMemberRegister,
   onOwnerPasswordSignIn,
-  onOwnerPasswordSetup,
-  onGoogleSignIn,
   error,
 }: LoginScreenProps) {
   const [tab, setTab] = useState<'member' | 'owner'>('member');
+  const [memberMode, setMemberMode] = useState<'login' | 'register'>('login');
+
+  // Member login fields
   const [memberCode, setMemberCode] = useState('');
   const [memberPassword, setMemberPassword] = useState('');
+
+  // Member registration fields
+  const [regName, setRegName] = useState('');
+  const [regMobile, setRegMobile] = useState('');
+  const [regMemberId, setRegMemberId] = useState('');
+  const [regIdEdited, setRegIdEdited] = useState(false);
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirm, setRegConfirm] = useState('');
+
+  // Owner login (strictly single password field)
   const [ownerPassword, setOwnerPassword] = useState('');
-  const [ownerConfirm, setOwnerConfirm] = useState('');
+
   const [showPass, setShowPass] = useState(false);
   const [loading, setLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
   const activeError = localError ?? error;
 
-  const handleMemberSubmit = async (e: React.FormEvent) => {
+  const idCheck = regMemberId.trim() ? checkMemberIdAvailability(regMemberId) : null;
+
+  const handleRegNameChange = (value: string) => {
+    setRegName(value);
+    if (!regIdEdited) {
+      setRegMemberId(value.trim() ? suggestMemberIdFromName(value) : '');
+    }
+  };
+
+  const handleMemberLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
     setLoading(true);
@@ -45,39 +82,37 @@ export function LoginScreen({
     }
   };
 
-  const handleOwnerSubmit = async (e: React.FormEvent) => {
+  const handleMemberRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
-    if (!hasOwnerPassword && ownerPassword !== ownerConfirm) {
+    if (regPassword !== regConfirm) {
       setLocalError('Passwords do not match.');
       return;
     }
     setLoading(true);
     try {
-      if (hasOwnerPassword) {
-        await onOwnerPasswordSignIn(ownerPassword);
-      } else {
-        await onOwnerPasswordSetup(ownerPassword);
-      }
+      await onMemberRegister({
+        fullName: regName,
+        mobile: regMobile,
+        memberCode: regMemberId,
+        password: regPassword,
+        confirmPassword: regConfirm,
+      });
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Unable to sign in.');
+      setLocalError(err instanceof Error ? err.message : 'Could not complete registration.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleGoogleClick = async () => {
+  const handleOwnerSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setLocalError(null);
     setLoading(true);
     try {
-      await onGoogleSignIn();
+      await onOwnerPasswordSignIn(ownerPassword);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in was cancelled.';
-      setLocalError(
-        msg.includes('unauthorized-domain')
-          ? 'Google sign-in requires this domain in Firebase Console. Use Owner password above for instant access.'
-          : msg
-      );
+      setLocalError(err instanceof Error ? err.message : 'Incorrect owner password. Access denied.');
     } finally {
       setLoading(false);
     }
@@ -109,7 +144,7 @@ export function LoginScreen({
           <div className="grid grid-cols-3 gap-6 pt-6 border-t border-slate-700/70">
             <div>
               <QrCode className="w-4 h-4 text-cyan-400 mb-2" />
-              <p className="text-sm font-medium text-white">QR & Self Check-In</p>
+              <p className="text-sm font-medium text-white">Daily Attendance</p>
               <p className="text-xs text-slate-400 mt-1">One entry per day with duplicate protection.</p>
             </div>
             <div>
@@ -120,7 +155,7 @@ export function LoginScreen({
             <div>
               <ShieldCheck className="w-4 h-4 text-emerald-400 mb-2" />
               <p className="text-sm font-medium text-white">Role Security</p>
-              <p className="text-xs text-slate-400 mt-1">Private Member accounts & full Owner control.</p>
+              <p className="text-xs text-slate-400 mt-1">Attendance-only Member view & full Owner control.</p>
             </div>
           </div>
         </div>
@@ -142,18 +177,22 @@ export function LoginScreen({
             <p className="text-xs font-medium text-slate-400">Member & Owner Portal</p>
           </div>
           <h2 className="font-display text-3xl font-bold text-white tracking-tight mb-2">
-            Sign in to CYFO
+            {tab === 'owner'
+              ? 'Owner Login'
+              : memberMode === 'register'
+              ? 'Member Registration'
+              : 'Sign in to CYFO'}
           </h2>
           <p className="text-sm text-slate-400 leading-relaxed mb-6">
-            {tab === 'member'
-              ? 'Sign in with the Member ID and password provided by your gym owner.'
-              : hasOwnerPassword
-              ? 'Sign in as the gym owner to manage members, fees, and attendance.'
-              : 'Create your Owner password once to lock and manage your gym workspace.'}
+            {tab === 'owner'
+              ? 'Enter the owner password to open the full management dashboard.'
+              : memberMode === 'register'
+              ? 'Create your unique Member ID and password to mark daily attendance.'
+              : 'Sign in with your Member ID and password to view and mark attendance.'}
           </p>
 
           {/* Role tab switcher */}
-          <div className="grid grid-cols-2 gap-1 p-1 mb-6 rounded-lg bg-slate-900 border border-slate-800">
+          <div className="grid grid-cols-2 gap-1 p-1 mb-5 rounded-lg bg-slate-900 border border-slate-800">
             <button
               type="button"
               onClick={() => {
@@ -167,7 +206,7 @@ export function LoginScreen({
               }`}
             >
               <UserCheck className="w-3.5 h-3.5" />
-              Member Login
+              Member
             </button>
             <button
               type="button"
@@ -182,7 +221,7 @@ export function LoginScreen({
               }`}
             >
               <KeyRound className="w-3.5 h-3.5" />
-              Owner Login
+              Owner
             </button>
           </div>
 
@@ -193,141 +232,248 @@ export function LoginScreen({
           )}
 
           {tab === 'member' ? (
-            <form onSubmit={handleMemberSubmit} className="space-y-4">
-              <label className="block text-xs font-medium text-slate-300">
-                Member ID
+            <div className="space-y-4">
+              {/* Member Login / Register toggle */}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMemberMode('login');
+                    setLocalError(null);
+                  }}
+                  className={`py-2 rounded-lg border font-semibold transition-colors ${
+                    memberMode === 'login'
+                      ? 'border-cyan-500/60 bg-cyan-500/10 text-cyan-300'
+                      : 'border-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Member Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMemberMode('register');
+                    setLocalError(null);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 py-2 rounded-lg border font-semibold transition-colors ${
+                    memberMode === 'register'
+                      ? 'border-cyan-500/60 bg-cyan-500/10 text-cyan-300'
+                      : 'border-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  New Member
+                </button>
+              </div>
+
+              {memberMode === 'login' ? (
+                <form onSubmit={handleMemberLoginSubmit} className="space-y-4">
+                  <label className="block text-xs font-medium text-slate-300">
+                    Member ID
+                    <input
+                      required
+                      type="text"
+                      autoComplete="username"
+                      value={memberCode}
+                      onChange={(e) => setMemberCode(e.target.value)}
+                      placeholder="e.g. rahulkumar"
+                      className="mt-1.5 w-full px-3.5 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                    />
+                  </label>
+
+                  <label className="block text-xs font-medium text-slate-300">
+                    Password
+                    <div className="relative mt-1.5">
+                      <input
+                        required
+                        type={showPass ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        value={memberPassword}
+                        onChange={(e) => setMemberPassword(e.target.value)}
+                        placeholder="Enter your password"
+                        className="w-full pl-3.5 pr-10 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPass((v) => !v)}
+                        aria-label={showPass ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
+                      >
+                        {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </label>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full flex items-center justify-center gap-2.5 px-5 py-3 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
+                  >
+                    <span>{loading ? 'Signing in...' : 'Sign in as Member'}</span>
+                    {!loading && <ArrowRight className="w-4 h-4" />}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleMemberRegisterSubmit} className="space-y-3.5">
+                  <label className="block text-xs font-medium text-slate-300">
+                    Full Name
+                    <input
+                      required
+                      type="text"
+                      value={regName}
+                      onChange={(e) => handleRegNameChange(e.target.value)}
+                      placeholder="e.g. Rahul Kumar"
+                      className="mt-1 w-full px-3.5 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                    />
+                  </label>
+
+                  <label className="block text-xs font-medium text-slate-300">
+                    Mobile Number
+                    <input
+                      required
+                      type="tel"
+                      value={regMobile}
+                      onChange={(e) => setRegMobile(e.target.value)}
+                      placeholder="e.g. 9876543210"
+                      className="mt-1 w-full px-3.5 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                    />
+                  </label>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300">
+                      Create Member ID
+                      <input
+                        required
+                        type="text"
+                        value={regMemberId}
+                        onChange={(e) => {
+                          setRegIdEdited(true);
+                          setRegMemberId(e.target.value.replace(/\s+/g, ''));
+                        }}
+                        placeholder="e.g. rahulkumar"
+                        className="mt-1 w-full px-3.5 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm font-mono text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                      />
+                    </label>
+                    {idCheck && (
+                      <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
+                        {idCheck.available ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-400">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            ID &ldquo;{idCheck.normalized}&rdquo; is available
+                          </span>
+                        ) : !idCheck.valid ? (
+                          <span className="inline-flex items-center gap-1 text-amber-400">
+                            <AlertCircle className="w-3.5 h-3.5" />
+                            Use 3–32 letters, numbers, &ldquo;-&rdquo; or &ldquo;_&rdquo;
+                          </span>
+                        ) : (
+                          <>
+                            <span className="inline-flex items-center gap-1 text-rose-400">
+                              <AlertCircle className="w-3.5 h-3.5" />
+                              Taken. Suggested: <strong className="font-mono">{idCheck.suggestion}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRegMemberId(idCheck.suggestion);
+                                setRegIdEdited(true);
+                              }}
+                              className="text-cyan-400 hover:text-cyan-300 font-semibold whitespace-nowrap"
+                            >
+                              Use ID
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <label className="block text-xs font-medium text-slate-300">
+                    Create Password
+                    <div className="relative mt-1">
+                      <input
+                        required
+                        minLength={4}
+                        type={showPass ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={regPassword}
+                        onChange={(e) => setRegPassword(e.target.value)}
+                        placeholder="Minimum 4 characters"
+                        className="w-full pl-3.5 pr-10 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPass((v) => !v)}
+                        aria-label={showPass ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
+                      >
+                        {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="block text-xs font-medium text-slate-300">
+                    Confirm Password
+                    <input
+                      required
+                      minLength={4}
+                      type={showPass ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      value={regConfirm}
+                      onChange={(e) => setRegConfirm(e.target.value)}
+                      placeholder="Re-enter password"
+                      className="mt-1 w-full px-3.5 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                    />
+                  </label>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full flex items-center justify-center gap-2.5 px-5 py-3 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
+                  >
+                    <span>{loading ? 'Registering...' : 'Register & Open Attendance'}</span>
+                    {!loading && <ArrowRight className="w-4 h-4" />}
+                  </button>
+                </form>
+              )}
+            </div>
+          ) : (
+            <form onSubmit={handleOwnerSubmit} className="space-y-4">
+              <div className="relative">
                 <input
                   required
-                  type="text"
-                  autoComplete="username"
-                  value={memberCode}
-                  onChange={(e) => setMemberCode(e.target.value)}
-                  placeholder="e.g. CYFO-1001"
-                  className="mt-1.5 w-full px-3.5 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm font-mono uppercase text-white placeholder:text-slate-500 placeholder:normal-case focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                  type={showPass ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  aria-label="Owner password"
+                  value={ownerPassword}
+                  onChange={(e) => setOwnerPassword(e.target.value)}
+                  placeholder="Enter owner password"
+                  className="w-full pl-4 pr-11 py-3 rounded-lg border border-slate-700 bg-slate-900/90 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
                 />
-              </label>
-
-              <label className="block text-xs font-medium text-slate-300">
-                Password
-                <div className="relative mt-1.5">
-                  <input
-                    required
-                    type={showPass ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    value={memberPassword}
-                    onChange={(e) => setMemberPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    className="w-full pl-3.5 pr-10 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPass((v) => !v)}
-                    aria-label={showPass ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
-                  >
-                    {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </label>
+                <button
+                  type="button"
+                  onClick={() => setShowPass((v) => !v)}
+                  aria-label={showPass ? 'Hide password' : 'Show password'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
+                >
+                  {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
 
               <button
                 type="submit"
                 disabled={loading}
                 className="w-full flex items-center justify-center gap-2.5 px-5 py-3 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
               >
-                <span>{loading ? 'Signing in...' : 'Sign in as Member'}</span>
+                <span>{loading ? 'Verifying...' : 'Open Owner Dashboard'}</span>
                 {!loading && <ArrowRight className="w-4 h-4" />}
               </button>
             </form>
-          ) : (
-            <div className="space-y-4">
-              <form onSubmit={handleOwnerSubmit} className="space-y-4">
-                <label className="block text-xs font-medium text-slate-300">
-                  {hasOwnerPassword ? 'Owner Password' : 'Create Owner Password'}
-                  <div className="relative mt-1.5">
-                    <input
-                      required
-                      minLength={4}
-                      type={showPass ? 'text' : 'password'}
-                      autoComplete={hasOwnerPassword ? 'current-password' : 'new-password'}
-                      value={ownerPassword}
-                      onChange={(e) => setOwnerPassword(e.target.value)}
-                      placeholder={hasOwnerPassword ? 'Enter owner password' : 'Minimum 4 characters'}
-                      className="w-full pl-3.5 pr-10 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPass((v) => !v)}
-                      aria-label={showPass ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
-                    >
-                      {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </label>
-
-                {!hasOwnerPassword && (
-                  <label className="block text-xs font-medium text-slate-300">
-                    Confirm Owner Password
-                    <input
-                      required
-                      minLength={4}
-                      type={showPass ? 'text' : 'password'}
-                      autoComplete="new-password"
-                      value={ownerConfirm}
-                      onChange={(e) => setOwnerConfirm(e.target.value)}
-                      placeholder="Re-enter password"
-                      className="mt-1.5 w-full px-3.5 py-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
-                    />
-                  </label>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full flex items-center justify-center gap-2.5 px-5 py-3 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
-                >
-                  <span>
-                    {loading
-                      ? 'Please wait...'
-                      : hasOwnerPassword
-                      ? 'Sign in as Owner'
-                      : 'Set Password & Open Dashboard'}
-                  </span>
-                  {!loading && <ArrowRight className="w-4 h-4" />}
-                </button>
-              </form>
-
-              <div className="relative py-1">
-                <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-slate-800" />
-                </div>
-                <div className="relative flex justify-center text-[11px]">
-                  <span className="bg-[#080C14] px-2 text-slate-500">or optional cloud sync</span>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => void handleGoogleClick()}
-                disabled={loading}
-                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-slate-700 bg-slate-900/70 hover:bg-slate-800 disabled:opacity-60 text-slate-200 text-xs font-medium transition-colors"
-              >
-                <Cloud className="w-3.5 h-3.5 text-cyan-400" />
-                <span>Continue with Google (Cloud Sync)</span>
-              </button>
-            </div>
           )}
-
-          <div className="mt-7 pt-5 border-t border-slate-800 space-y-2 text-xs text-slate-400">
-            <p className="font-medium text-slate-300">Access permissions</p>
-            <p>Owner — Full control: member IDs, passwords, block/activate, fees & attendance edits</p>
-            <p>Member — Private portal: own profile, self attendance & history only</p>
-          </div>
         </div>
 
         <p className="text-xs text-slate-500 text-center lg:text-left">
-          CYFO Smart Gym Management · Hashed Passwords & Role Isolation
+          CYFO Smart Gym Management · Encrypted Passwords & Role Protection
         </p>
       </div>
     </div>
